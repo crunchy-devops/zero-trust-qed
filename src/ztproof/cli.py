@@ -61,8 +61,16 @@ def _start(args: argparse.Namespace) -> Run:
         problems = _outside_golden(problems)
     cleared = None
     if args.calibration:
-        cleared = calibration.clearance(args.calibration, model=args.model, effort=args.effort,
-                                        max_attempts=args.max_attempts)
+        if batch is not None:
+            by_id = {p.id: p for p in problems}
+            selected_problems = [by_id[pid] for pid in batch.problems]
+        else:
+            selected_problems = problems
+        target_imports = sorted({i for p in selected_problems for i in p.imports})
+        cleared = calibration.clearance(
+            args.calibration, model=args.model, effort=args.effort, max_attempts=args.max_attempts,
+            strict=getattr(args, "strict", False), target_imports=target_imports,
+        )
     return init_run(
         problems=problems, only=args.only or None, max_attempts=args.max_attempts, model=args.model,
         effort=args.effort, run_id=args.run_id, force=args.force, batch=batch, calibrated_by=cleared,
@@ -163,7 +171,10 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
                 raise ProblemError(f"no batch named {args.next_batch!r} in batches/")
             following = [by_id[pid] for pid in named[0].problems]
         next_imports = sorted({i for p in following for i in p.imports})
-    result = calibration.calibrate(run, tpm_limit=args.tpm_limit, next_imports=next_imports)
+    result = calibration.calibrate(
+        run, tpm_limit=args.tpm_limit, next_imports=next_imports,
+        require_canaries=args.strict, require_full_batch=args.strict,
+    )
     calibration.save(run, result)
     text = calibration.render(result)
     print(text)
@@ -284,13 +295,21 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     run = _start(args)
     print(f"run directory: {run.path}")
-    check_statements(run, _config(args))
+    ok = check_statements(run, _config(args))
+    if not ok:
+        _write_report(run)
+        print(render(run))
+        print("ztproof: one or more pinned statements did not elaborate", file=sys.stderr)
+        return 1
     generator = AnthropicGenerator(run.meta["model"], run.meta["effort"])
     while run.open_steps():
         generate_round(run, generator, jobs=args.jobs)
         verify_round(run, _config(args), jobs=args.jobs)
     _write_report(run)
     print(render(run))
+    if run.meta.get("aborted"):
+        print(f"ztproof: run incomplete: {run.meta['aborted']}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -351,6 +370,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--force", action="store_true", help="also attempt steps that already have an accepted proof")
         p.add_argument("--calibration", metavar="RUN_ID",
                        help="the Stage 0 run that cleared this one; refused unless it was a go for this configuration")
+        p.add_argument("--strict", action="store_true",
+                       help="require full golden batch and passing canaries for Stage 0 clearance")
 
     add("problems", cmd_problems, "list the pinned problems and their steps")
     add("batches", cmd_batches, "list the batches and how far each document is formalised")
@@ -380,6 +401,8 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--tpm-limit", type=int, default=int(os.environ.get("ZTPROOF_TPM_LIMIT") or 0) or None,
                    help="the account's tokens-per-minute limit for the model, if known")
     c.add_argument("--summary", action="store_true", help="also append the result to the CI job summary")
+    c.add_argument("--strict", action="store_true",
+                   help="fail Stage 0 unless the full golden batch ran and every canary passed")
     selection(add("run", cmd_run, "all stages in one process, for local use"))
     add("recheck", cmd_recheck, "re-run the gate on every accepted proof in proofs/")
     pr = add("prompt", cmd_prompt, "print the first prompt for one step, without asking a model")

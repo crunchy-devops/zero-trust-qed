@@ -80,3 +80,37 @@ def test_the_canaries_run_before_any_model_is_asked_and_in_ci():
     # recorded with the golden run, so that the calibration can refuse a go without them
     assert '--run "$RUN0"' in steps("prove.yml")[canaries]["run"]
     assert any("ztproof canaries" in str(s.get("run", "")) for s in steps("ci.yml"))
+
+
+def test_checkout_does_not_persist_credentials():
+    for workflow in ("prove.yml", "ci.yml"):
+        checkouts = [s for s in steps(workflow) if str(s.get("uses", "")).startswith("actions/checkout@")]
+        assert checkouts, workflow
+        for step in checkouts:
+            assert step.get("with", {}).get("persist-credentials") is False, workflow
+
+
+def test_prove_push_is_restricted_to_main_and_ci_runs_on_pull_requests():
+    prove = yaml.safe_load((WORKFLOWS / "prove.yml").read_text(encoding="utf-8"))
+    ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+    # PyYAML parses bare `on:` as boolean True
+    prove_on = prove.get("on") or prove.get(True) or {}
+    ci_on = ci.get("on") or ci.get(True) or {}
+    assert prove_on["push"]["branches"] == ["main"]
+    assert "pull_request" in ci_on
+
+
+def test_prove_hardening_invariants():
+    text = (WORKFLOWS / "prove.yml").read_text(encoding="utf-8")
+    assert "for item in $ONLY" not in text
+    assert "pip install -e" not in text
+    assert "core.hooksPath=/dev/null" in text
+    for step in steps("prove.yml"):
+        cmd = str(step.get("run", ""))
+        if "ztproof verify " in cmd:
+            assert step.get("env", {}).get("ZTPROOF_SANDBOX") in {"docker", "bwrap"}, step.get("name")
+        if "ztproof calibrate " in cmd:
+            assert "--strict" in cmd, step.get("name")
+        if "ztproof init " in cmd and "--calibration" in cmd:
+            assert "--strict" in cmd, step.get("name")
+

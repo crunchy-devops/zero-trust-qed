@@ -82,7 +82,8 @@ class Problem:
         """The named assumptions of the context pack that this step takes as hypotheses."""
         if not self.context or not step.signature:
             return []
-        return [a for a in self.context.assumptions if re.search(rf"\b{re.escape(a.short)}\b", step.signature)]
+        hyp_text = context_pack.signature_hypothesis_text(step.signature)
+        return [a for a in self.context.assumptions if re.search(rf"\b{re.escape(a.short)}\b", hyp_text)]
 
     @property
     def needs_packages(self) -> bool:
@@ -180,7 +181,7 @@ def load_problem(path: Path) -> Problem:
                 theorem=theorem,
                 signature=signature,
                 formalised_by=_text(raw, "formalised_by", swhere, required=bool(theorem)),
-                reviewed_by=_text(raw, "reviewed_by", swhere, required=False),
+                reviewed_by=context_pack.normalize_reviewer(_text(raw, "reviewed_by", swhere, required=False)),
                 expect=_text(raw, "expect", swhere, required=False) or "proved",
             )
         )

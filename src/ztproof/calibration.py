@@ -24,7 +24,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from . import __version__, gate
-from .pipeline import GOLDEN_DIR, RUNS_DIR, Run, Target, _read_json, _write_json, platform_tree_sha256
+from .pipeline import (GOLDEN_DIR, RUNS_DIR, Run, Target, _read_json, _write_json,
+                       platform_tree_sha256, validate_run_id)
 from .problem import Batch, Problem, ProblemError
 from .prompt import PROMPT_VERSION
 
@@ -37,7 +38,7 @@ NOT_EVALUATED = [
     ("Signature and semantic check: a formaliser and an adversarial auditor on the canary set",
      "the platform has no formalisation or audit stage; Lean statements are pinned by hand before a run, and each names who wrote it and who reviewed it"),
     ("Containerised runners and their memory limit",
-     "Lean runs directly on the CI runner; the memory figure below is per Lean process, not per container"),
+     "Lean runs directly on the CI runner unless ZTPROOF_SANDBOX is set; the memory figure below is per Lean process"),
 ]
 
 
@@ -60,6 +61,8 @@ class Calibration:
     configuration_sha256: str
     not_evaluated: list[dict] = field(default_factory=list)
     previous: dict | None = None
+    canaries_passed: bool | None = None
+    complete_batch: bool = True
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -128,7 +131,12 @@ def measure(run: Run) -> dict:
             if v.get("stages"):
                 gate_seconds.append(total)
     generations = [g for g in _generations(run) if not g.get("error")]
-    tokens = [g["usage"].get("input_tokens", 0) + g["usage"].get("output_tokens", 0) for g in generations if g.get("usage")]
+    tokens = [
+        g["usage"].get("input_tokens", 0)
+        + g["usage"].get("output_tokens", 0)
+        + g["usage"].get("thinking_tokens", 0)
+        for g in generations if g.get("usage")
+    ]
     seconds = [g.get("seconds", 0.0) for g in generations]
     # One worker sends one request at a time, so its token rate is tokens over wall time.
     rate = (sum(tokens) / (sum(seconds) / 60)) if tokens and sum(seconds) > 0 else None
@@ -200,21 +208,48 @@ def size_workers(metrics: dict, host: dict, tpm_limit: int | None, unmeasured: l
 
 
 def _previous(run: Run, config_sha: str) -> dict | None:
-    """The latest earlier calibration on file, for the same batch, to set side by side."""
-    found = None
-    for path in sorted(RUNS_DIR.glob("*/calibration.json")):
+    """The latest earlier calibration on file, for the same batch, sorted by run
+    start timestamp rather than lexicographic directory name."""
+    candidates: list[tuple[str, str, dict]] = []
+    batch_id = (run.meta.get("batch") or {}).get("id")
+    for path in RUNS_DIR.glob("*/calibration.json") if RUNS_DIR.is_dir() else []:
         if path.parent == run.path:
             continue
         data = _read_json(path)
-        if data.get("batch") == (run.meta.get("batch") or {}).get("id"):
-            found = {"run_id": data["run_id"], "go": data["go"],
-                     "same_configuration": data.get("configuration_sha256") == config_sha,
-                     "pass_rate": data["metrics"].get("pass_rate"), "pass_at_1": data["metrics"].get("pass_at_1"),
-                     "peak_lean_mb": data["metrics"].get("peak_lean_mb")}
-    return found
+        if data.get("batch") != batch_id:
+            continue
+        run_meta_path = path.parent / "run.json"
+        started = _read_json(run_meta_path).get("started", "") if run_meta_path.is_file() else ""
+        candidates.append((started, path.parent.name, data))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    data = candidates[-1][2]
+    return {
+        "run_id": data["run_id"], "go": data["go"],
+        "same_configuration": data.get("configuration_sha256") == config_sha,
+        "pass_rate": data["metrics"].get("pass_rate"), "pass_at_1": data["metrics"].get("pass_at_1"),
+        "peak_lean_mb": data["metrics"].get("peak_lean_mb"),
+    }
 
 
-def calibrate(run: Run, tpm_limit: int | None = None, next_imports: list[str] | None = None) -> Calibration:
+def _is_complete_batch(run: Run) -> bool:
+    if run.meta.get("only"):
+        return False
+    expected = run.meta.get("expected_steps")
+    if expected is not None:
+        return set(expected).issubset(set(run.meta.get("steps", [])))
+    return True
+
+
+def calibrate(
+    run: Run,
+    tpm_limit: int | None = None,
+    next_imports: list[str] | None = None,
+    *,
+    require_canaries: bool = False,
+    require_full_batch: bool = False,
+) -> Calibration:
     """Judge a finished golden run against the thresholds it started with.
 
     `next_imports` lists what the batch to follow imports. Whatever the golden run
@@ -225,6 +260,7 @@ def calibrate(run: Run, tpm_limit: int | None = None, next_imports: list[str] | 
         raise ProblemError(f"run {run.meta['run_id']} is not a calibration run: its batch has no [calibration] table")
     metrics = measure(run)
     criteria: list[Criterion] = []
+    complete_batch = _is_complete_batch(run)
 
     def add(name: str, passed: bool | None, detail: str) -> None:
         criteria.append(Criterion(name, passed, detail))
@@ -232,6 +268,10 @@ def calibrate(run: Run, tpm_limit: int | None = None, next_imports: list[str] | 
     add("The run completed", not run.meta.get("aborted") and not run.open_steps() and
         all(run.pending(t) is None for t in run.targets),
         run.meta.get("aborted") or "every claim was either proved or used its attempts")
+    if require_full_batch:
+        add("The full golden batch ran", complete_batch,
+            "all formalised golden claims and controls were included" if complete_batch
+            else "partial calibration run (--only or missing golden steps)")
     add("Every golden statement elaborates", not metrics["invalid_statements"],
         ", ".join(metrics["invalid_statements"]) or "all of them")
     add("No false statement was accepted", not metrics["controls_accepted"] if metrics["controls"] else None,
@@ -239,14 +279,18 @@ def calibrate(run: Run, tpm_limit: int | None = None, next_imports: list[str] | 
         if metrics["controls"] else "the batch holds no negative control")
 
     canaries_file = run.path / "canaries.json"
+    canaries_passed: bool | None = None
     if canaries_file.is_file():
         seen = _read_json(canaries_file)
         dead = [r["canary"] for r in seen["results"] if not r["ok"]]
-        add("Every canary was rejected, and for its own reason", seen["complete"] and not dead,
+        canaries_passed = bool(seen["complete"] and not dead)
+        add("Every canary was rejected, and for its own reason", canaries_passed,
             ", ".join(dead + [f"no canary for: {m}" for m in seen["missing_moves"]])
             or f"{len(seen['results'])} canaries, all rejected as expected")
     else:
-        add("Every canary was rejected, and for its own reason", None, "the canaries were not run with this calibration")
+        add("Every canary was rejected, and for its own reason",
+            False if require_canaries else None,
+            "the canaries were not run with this calibration")
 
     def share(value: float | None) -> str:
         return "n/a" if value is None else f"{value:.0%}"
@@ -262,7 +306,7 @@ def calibrate(run: Run, tpm_limit: int | None = None, next_imports: list[str] | 
     peak_max = thresholds.get("max_peak_lean_mb")
     peak = metrics["peak_lean_mb"]
     add("Peak memory of one Lean process", None if peak_max is None else (peak is not None and peak <= peak_max),
-        (f"{peak:.0f} MB" if peak else "not measured") + (f", limit {peak_max:.0f} MB" if peak_max is not None else ", no limit set"))
+        (f"{peak:.0f} MB" if peak is not None else "not measured") + (f", limit {peak_max:.0f} MB" if peak_max is not None else ", no limit set"))
 
     config = configuration(run)
     config_sha = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
@@ -280,7 +324,13 @@ def calibrate(run: Run, tpm_limit: int | None = None, next_imports: list[str] | 
             {"criterion": f"Memory and time of a Lean check that imports {name}",
              "why": f"no golden claim imports {name}, so Lean checks will run one at a time"} for name in unmeasured],
         previous=_previous(run, config_sha),
+        canaries_passed=canaries_passed,
+        complete_batch=complete_batch,
     )
+
+
+def _fmt(value, suffix: str = "") -> str:
+    return "n/a" if value is None else f"{value}{suffix}"
 
 
 def render(c: Calibration) -> str:
@@ -304,11 +354,11 @@ def render(c: Calibration) -> str:
             f"| Outcomes | {', '.join(f'{k}: {v}' for k, v in m['outcomes'].items()) or 'none'} |",
             f"| Golden claims not proved | {', '.join(m['not_proved']) or 'none'} |",
             f"| Model requests answered | {m['requests']} |",
-            f"| Tokens per request, mean | {m['tokens_per_request_mean'] or 'n/a'} |",
-            f"| Seconds per request, mean | {m['request_seconds_mean'] or 'n/a'} |",
-            f"| Tokens per minute, one worker | {m['tokens_per_minute_per_worker'] or 'n/a'} |",
-            f"| Peak memory of one Lean process | {str(m['peak_lean_mb']) + ' MB' if m['peak_lean_mb'] else 'n/a'} |",
-            f"| Gate time per attempt, mean and max | {m['gate_seconds_mean'] or 'n/a'} s, {m['gate_seconds_max'] or 'n/a'} s |",
+            f"| Tokens per request, mean | {_fmt(m['tokens_per_request_mean'])} |",
+            f"| Seconds per request, mean | {_fmt(m['request_seconds_mean'])} |",
+            f"| Tokens per minute, one worker | {_fmt(m['tokens_per_minute_per_worker'])} |",
+            f"| Peak memory of one Lean process | {_fmt(m['peak_lean_mb'], ' MB')} |",
+            f"| Gate time per attempt, mean and max | {_fmt(m['gate_seconds_mean'])} s, {_fmt(m['gate_seconds_max'])} s |",
             "", "## Worker pools for the production batch", "",
             f"* Lean checks at a time: **{s['verify_jobs']}** (machine: {s['basis']['ram_mb']} MB, {s['basis']['cpus']} CPUs; "
             f"{s['basis']['headroom']:.0%} of memory over the peak gives {s['basis']['workers_by_ram']}"
@@ -394,26 +444,49 @@ def check_references(batch: Batch, problems: dict[str, Problem], config: gate.Ga
 # --- clearing the next run ------------------------------------------------------------
 
 
-def clearance(calibration_run: str, *, model: str, effort: str, max_attempts: int,
-              runs_dir: Path = RUNS_DIR) -> dict:
+def clearance(
+    calibration_run: str,
+    *,
+    model: str,
+    effort: str,
+    max_attempts: int,
+    runs_dir: Path = RUNS_DIR,
+    strict: bool = False,
+    target_imports: list[str] | None = None,
+) -> dict:
     """The record a production run keeps of the calibration that cleared it.
 
     Refuses a calibration that was a no-go, and one made with another model, effort,
-    prompt version, attempt budget or platform tree. What can only be known once the
-    run is under way (the model that really answered, the Lean and Mathlib builds)
-    is in the calibration's own file, for the reader to compare.
+    prompt version, attempt budget or platform tree. When `strict=True`, also requires
+    that the full golden batch ran and every canary passed. If `target_imports`
+    includes libraries not measured during calibration, `verify_jobs` is capped at 1.
     """
-    path = runs_dir / calibration_run / "calibration.json"
+    run_dir = validate_run_id(calibration_run, runs_dir)
+    path = run_dir / "calibration.json"
     if not path.is_file():
         raise ProblemError(f"no calibration on file for run {calibration_run!r}")
     data = _read_json(path)
     if not data["go"]:
         raise ProblemError(f"calibration {calibration_run} was a no-go: the batch must not start")
-    now = {"platform_version": __version__, "platform_tree_sha256": platform_tree_sha256(), "model_requested": model,
+    if data.get("canaries_passed") is False:
+        raise ProblemError(f"calibration {calibration_run} failed its canary checks: the batch must not start")
+    if strict:
+        if data.get("canaries_passed") is not True:
+            raise ProblemError(f"calibration {calibration_run} did not run canaries; strict clearance refused")
+        if not data.get("complete_batch", True):
+            raise ProblemError(f"calibration {calibration_run} was a partial run; strict clearance refused")
+    tree_sha = platform_tree_sha256()
+    if not tree_sha or tree_sha == "unknown":
+        raise ProblemError("cannot compute platform_tree_sha256; refusing calibration clearance")
+    now = {"platform_version": __version__, "platform_tree_sha256": tree_sha, "model_requested": model,
            "effort": effort, "prompt_version": PROMPT_VERSION, "max_attempts": max_attempts}
     differs = [k for k in REQUESTED if data["configuration"].get(k) != now[k]]
     if differs:
         raise ProblemError(f"calibration {calibration_run} was made with another configuration "
                            f"({', '.join(differs)} differ): calibrate again")
+    measured_imports = set(data["configuration"].get("imports") or [])
+    verify_jobs = data["sizing"]["verify_jobs"]
+    if target_imports and (set(target_imports) - measured_imports):
+        verify_jobs = 1
     return {"run_id": data["run_id"], "batch": data["batch"], "configuration_sha256": data["configuration_sha256"],
-            "verify_jobs": data["sizing"]["verify_jobs"], "generate_jobs": data["sizing"]["generate_jobs"]}
+            "verify_jobs": verify_jobs, "generate_jobs": data["sizing"]["generate_jobs"]}

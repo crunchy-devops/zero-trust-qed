@@ -412,9 +412,64 @@ function buildV2Prompt(problem: ProblemItem, step: ProblemStep, maxAttempts: num
   };
 }
 
-function stripLeanComments(code: string): string {
-  // Remove block comments /- ... -/ and line comments -- ...
-  return code.replace(/\/-[\s\S]*?-\//g, ' ').replace(/--[^\n]*/g, '');
+function stripLeanCommentsAndStrings(code: string): string {
+  const out: string[] = [];
+  let i = 0;
+  let depth = 0;
+  let inString = false;
+  const n = code.length;
+  while (i < n) {
+    const ch = code[i];
+    const nxt = i + 1 < n ? code[i + 1] : '';
+    if (inString) {
+      if (ch === '\\' && i + 1 < n) {
+        out.push('  ');
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      out.push(ch === '\n' ? '\n' : ' ');
+      i += 1;
+      continue;
+    }
+    if (depth > 0) {
+      if (ch === '/' && nxt === '-') {
+        depth += 1;
+        out.push('  ');
+        i += 2;
+      } else if (ch === '-' && nxt === '/') {
+        depth -= 1;
+        out.push('  ');
+        i += 2;
+      } else {
+        out.push(ch === '\n' ? '\n' : ' ');
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '-' && nxt === '-') {
+      while (i < n && code[i] !== '\n') {
+        out.push(' ');
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && nxt === '-') {
+      depth = 1;
+      out.push('  ');
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out.push(' ');
+      i += 1;
+      continue;
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join('');
 }
 
 function runStaticPreGate(problem: ProblemItem, step: ProblemStep, body: string) {
@@ -423,7 +478,8 @@ function runStaticPreGate(problem: ProblemItem, step: ProblemStep, body: string)
   const fullSource = header + body.trimEnd() + '\n';
   const attemptSha = sha256(fullSource);
   const stmtSha = sha256(`${preambleSource(problem)}\0${statementSource(problem, step)}`);
-  const clean = stripLeanComments(body);
+  const clean = stripLeanCommentsAndStrings(body);
+  const normalized = clean.replace(/[«»]/g, '');
 
   const stages: Array<{ name: string; passed: boolean; detail: string }> = [];
   const diagnostics: string[] = [];
@@ -443,8 +499,8 @@ function runStaticPreGate(problem: ProblemItem, step: ProblemStep, body: string)
     };
   }
 
-  // Pre-check 2: maxHeartbeats override
-  if (problem.context?.max_heartbeats && /\bset_option\s+maxHeartbeats\b/.test(clean)) {
+  // Pre-check 2: maxHeartbeats override (including comment/guillemet evasion)
+  if (problem.context?.max_heartbeats && /\bset_option\s+maxHeartbeats\b/.test(normalized)) {
     stages.push({ name: 'budget', passed: false, detail: 'the attempt sets `maxHeartbeats`' });
     return {
       mode: 'static_precheck',

@@ -10,7 +10,8 @@ name: Prove
 # is, its measurements set how many requests and Lean checks run at a time.
 #
 # The model key and the untrusted Lean code never share a step: "ask the model"
-# steps hold the key and run no Lean; "verify" steps run Lean and hold no key.
+# steps hold the key and run no Lean; "verify" steps run Lean inside an isolated
+# container sandbox and hold neither the model key nor persisted git credentials.
 # That is why the rounds are written out one by one below and not as a loop.
 
 on:
@@ -30,6 +31,8 @@ on:
         type: boolean
         default: false
   push:
+    branches:
+      - main
     paths:
       - "problems/**"
       - "prompts/**"
@@ -79,6 +82,7 @@ jobs:
         if: steps.key.outputs.present == 'true'
         with:
           ref: ${{ github.ref_name }}
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: steps.key.outputs.present == 'true'
@@ -94,7 +98,11 @@ jobs:
 
       - name: Install the platform
         if: steps.key.outputs.present == 'true'
-        run: pip install -e .
+        run: pip install .
+
+      - name: Pull sandbox image for untrusted Lean elaboration
+        if: steps.key.outputs.present == 'true'
+        run: docker pull ubuntu:24.04
 
       # ---------------------------------------------------------------- Stage 0
 
@@ -128,6 +136,9 @@ jobs:
 
       - name: "Stage 0, round 1: verify in Lean (runs untrusted code, holds no key)"
         if: steps.key.outputs.present == 'true'
+        env:
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN0" --jobs 1
 
       - name: "Stage 0, round 2: ask the model (holds the key, runs no Lean)"
@@ -138,6 +149,9 @@ jobs:
 
       - name: "Stage 0, round 2: verify in Lean (runs untrusted code, holds no key)"
         if: steps.key.outputs.present == 'true'
+        env:
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN0" --jobs 1
 
       - name: "Stage 0, round 3: ask the model (holds the key, runs no Lean)"
@@ -148,6 +162,9 @@ jobs:
 
       - name: "Stage 0, round 3: verify in Lean (runs untrusted code, holds no key)"
         if: steps.key.outputs.present == 'true'
+        env:
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN0" --jobs 1
 
       - name: "Stage 0, round 4: ask the model (holds the key, runs no Lean)"
@@ -158,6 +175,9 @@ jobs:
 
       - name: "Stage 0, round 4: verify in Lean (runs untrusted code, holds no key)"
         if: steps.key.outputs.present == 'true'
+        env:
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN0" --jobs 1
 
       - name: "Stage 0, round 5: ask the model (holds the key, runs no Lean)"
@@ -168,6 +188,9 @@ jobs:
 
       - name: "Stage 0, round 5: verify in Lean (runs untrusted code, holds no key)"
         if: steps.key.outputs.present == 'true'
+        env:
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN0" --jobs 1
 
       - name: "Stage 0, round 6: ask the model (holds the key, runs no Lean)"
@@ -178,6 +201,9 @@ jobs:
 
       - name: "Stage 0, round 6: verify in Lean (runs untrusted code, holds no key)"
         if: steps.key.outputs.present == 'true'
+        env:
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN0" --jobs 1
 
       - name: "Stage 0, round 7: ask the model (holds the key, runs no Lean)"
@@ -188,6 +214,9 @@ jobs:
 
       - name: "Stage 0, round 7: verify in Lean (runs untrusted code, holds no key)"
         if: steps.key.outputs.present == 'true'
+        env:
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN0" --jobs 1
 
       - name: "Stage 0, round 8: ask the model (holds the key, runs no Lean)"
@@ -198,6 +227,9 @@ jobs:
 
       - name: "Stage 0, round 8: verify in Lean (runs untrusted code, holds no key)"
         if: steps.key.outputs.present == 'true'
+        env:
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN0" --jobs 1
 
       - name: "Stage 0: go or no-go, and the worker pools"
@@ -205,9 +237,9 @@ jobs:
         if: steps.key.outputs.present == 'true'
         run: |
           if [ "$PRODUCTION" = "true" ]; then
-            ztproof calibrate --run "$RUN0" --summary --next-batch "$BATCH"
+            ztproof calibrate --run "$RUN0" --strict --summary --next-batch "$BATCH"
           else
-            ztproof calibrate --run "$RUN0" --summary
+            ztproof calibrate --run "$RUN0" --strict --summary
           fi
 
       # ------------------------------------------------- the batch, if Stage 0 said go
@@ -220,9 +252,12 @@ jobs:
           ONLY: ${{ inputs.only }}
           FORCE: ${{ inputs.force }}
         run: |
-          args=(--max-attempts "$MAX_ATTEMPTS" --run-id "$(date -u +%Y%m%dT%H%M%SZ)-gh${GITHUB_RUN_NUMBER}" --calibration "$RUN0_ID")
+          args=(--max-attempts "$MAX_ATTEMPTS" --run-id "$(date -u +%Y%m%dT%H%M%SZ)-gh${GITHUB_RUN_NUMBER}" --calibration "$RUN0_ID" --strict)
           if [ -n "$BATCH" ]; then args+=(--batch "$BATCH"); fi
-          for item in $ONLY; do args+=(--only "$item"); done
+          if [ -n "$ONLY" ]; then
+            read -r -a only_items <<< "$ONLY"
+            for item in "${only_items[@]}"; do args+=(--only "$item"); done
+          fi
           if [ "$FORCE" = "true" ]; then args+=(--force); fi
           RUN="$(ztproof init "${args[@]}")"
           echo "RUN=$RUN" >> "$GITHUB_ENV"
@@ -243,6 +278,8 @@ jobs:
         if: steps.key.outputs.present == 'true' && env.PRODUCTION == 'true'
         env:
           JOBS: ${{ steps.stage0.outputs.verify_jobs }}
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN" --jobs "$JOBS"
 
       - name: "Batch, round 2: ask the model (holds the key, runs no Lean)"
@@ -256,6 +293,8 @@ jobs:
         if: steps.key.outputs.present == 'true' && env.PRODUCTION == 'true'
         env:
           JOBS: ${{ steps.stage0.outputs.verify_jobs }}
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN" --jobs "$JOBS"
 
       - name: "Batch, round 3: ask the model (holds the key, runs no Lean)"
@@ -269,6 +308,8 @@ jobs:
         if: steps.key.outputs.present == 'true' && env.PRODUCTION == 'true'
         env:
           JOBS: ${{ steps.stage0.outputs.verify_jobs }}
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN" --jobs "$JOBS"
 
       - name: "Batch, round 4: ask the model (holds the key, runs no Lean)"
@@ -282,6 +323,8 @@ jobs:
         if: steps.key.outputs.present == 'true' && env.PRODUCTION == 'true'
         env:
           JOBS: ${{ steps.stage0.outputs.verify_jobs }}
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN" --jobs "$JOBS"
 
       - name: "Batch, round 5: ask the model (holds the key, runs no Lean)"
@@ -295,6 +338,8 @@ jobs:
         if: steps.key.outputs.present == 'true' && env.PRODUCTION == 'true'
         env:
           JOBS: ${{ steps.stage0.outputs.verify_jobs }}
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN" --jobs "$JOBS"
 
       - name: "Batch, round 6: ask the model (holds the key, runs no Lean)"
@@ -308,6 +353,8 @@ jobs:
         if: steps.key.outputs.present == 'true' && env.PRODUCTION == 'true'
         env:
           JOBS: ${{ steps.stage0.outputs.verify_jobs }}
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN" --jobs "$JOBS"
 
       - name: "Batch, round 7: ask the model (holds the key, runs no Lean)"
@@ -321,6 +368,8 @@ jobs:
         if: steps.key.outputs.present == 'true' && env.PRODUCTION == 'true'
         env:
           JOBS: ${{ steps.stage0.outputs.verify_jobs }}
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN" --jobs "$JOBS"
 
       - name: "Batch, round 8: ask the model (holds the key, runs no Lean)"
@@ -334,6 +383,8 @@ jobs:
         if: steps.key.outputs.present == 'true' && env.PRODUCTION == 'true'
         env:
           JOBS: ${{ steps.stage0.outputs.verify_jobs }}
+          ZTPROOF_SANDBOX: docker
+          ZTPROOF_SANDBOX_IMAGE: ubuntu:24.04
         run: ztproof verify --run "$RUN" --jobs "$JOBS"
 
       # ------------------------------------------------------------- the records
@@ -349,16 +400,21 @@ jobs:
 
       - name: Commit the audit trail and any accepted proof
         if: always() && steps.key.outputs.present == 'true' && env.RUN0 != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           ztproof report --run "$RUN0" > /dev/null || true
           if [ -n "$RUN" ]; then ztproof report --run "$RUN" > /dev/null || true; fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add audit/runs proofs
-          if git diff --cached --quiet; then echo "nothing to record"; exit 0; fi
-          git commit -m "audit: record calibration ${RUN0_ID}${RUN_ID:+ and run ${RUN_ID}}"
+          git -c core.hooksPath=/dev/null config user.name "github-actions[bot]"
+          git -c core.hooksPath=/dev/null config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -c core.hooksPath=/dev/null add audit/runs proofs
+          if git -c core.hooksPath=/dev/null diff --cached --quiet; then echo "nothing to record"; exit 0; fi
+          git -c core.hooksPath=/dev/null commit -m "audit: record calibration ${RUN0_ID}${RUN_ID:+ and run ${RUN_ID}}"
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
           for try in 1 2 3; do
-            git pull --rebase origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}" && exit 0
+            git -c core.hooksPath=/dev/null -c "http.https://github.com/.extraheader=${AUTH_HEADER}" pull --rebase origin "${GITHUB_REF_NAME}" \
+              && git -c core.hooksPath=/dev/null -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin "HEAD:${GITHUB_REF_NAME}" \
+              && exit 0
             sleep $((try * 5))
           done
           exit 1
