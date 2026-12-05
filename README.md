@@ -4,8 +4,6 @@
 
 This repository is the platform behind the book *Zero-trust AI*. It takes a mathematical statement, asks a language model for a proof, and believes nothing the model says. A proof counts only when the Lean 4 kernel has accepted it for the exact statement we pinned, and every attempt that did not get that far is kept on record.
 
-The repository is still called `kbp-sample`, for historical reasons that no longer apply.
-
 ## The pipeline
 
 ```text
