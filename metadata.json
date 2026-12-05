@@ -1,0 +1,5 @@
+{
+  "name": "Zero-Trust Proof & Lake Manager",
+  "description": "Python Flask and Web management console for Lean 4 Lake builds, Mathlib cache, pinned problems, cheat canaries, and zero-trust proof verification.",
+  "requestFramePermissions": []
+}
