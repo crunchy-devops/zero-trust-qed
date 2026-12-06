@@ -4,6 +4,7 @@ import path from 'node:path';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import * as TOML from 'smol-toml';
 import YAML from 'yaml';
+import { telemetry } from './telemetry.ts';
 
 export const AUTOFORMALISE_MODEL = 'gemini-4-hydrogen';
 
@@ -670,6 +671,10 @@ export async function runAutoformalisation(
 
   let lastError: unknown = null;
   let rawText = '';
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let thinkingTokens = 0;
+  const startedAt = Date.now();
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const response = await ai.models.generateContent({
@@ -682,6 +687,18 @@ export async function runAutoformalisation(
           thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
         },
       });
+      const usageMeta = (response as unknown as {
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+          thoughtsTokenCount?: number;
+        };
+      }).usageMetadata;
+      if (usageMeta) {
+        inputTokens += Number(usageMeta.promptTokenCount || 0);
+        outputTokens += Number(usageMeta.candidatesTokenCount || 0);
+        thinkingTokens += Number(usageMeta.thoughtsTokenCount || 0);
+      }
       rawText = (response.text ?? '').trim();
       if (!rawText) {
         throw new Error('Model returned an empty response.');
@@ -697,7 +714,20 @@ export async function runAutoformalisation(
     }
   }
 
+  const durationSeconds = (Date.now() - startedAt) / 1000;
+
   if (lastError) {
+    telemetry.recordLlmUsage({
+      provider: 'google',
+      model: AUTOFORMALISE_MODEL,
+      operation: 'autoformalise',
+      inputTokens,
+      outputTokens,
+      thinkingTokens,
+      durationSeconds,
+      status: 'error',
+      extra: { library_mode: params.library_mode || 'auto' },
+    });
     const msg = lastError instanceof Error ? lastError.message : String(lastError);
     const wrapped = new Error(`Autoformalisation model request failed: ${msg}`);
     (wrapped as Error & { statusCode?: number }).statusCode = /403|401|API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)
@@ -707,6 +737,18 @@ export async function runAutoformalisation(
         : 500;
     throw wrapped;
   }
+
+  const estimatedCostUsd = telemetry.recordLlmUsage({
+    provider: 'google',
+    model: AUTOFORMALISE_MODEL,
+    operation: 'autoformalise',
+    inputTokens,
+    outputTokens,
+    thinkingTokens,
+    durationSeconds,
+    status: 'ok',
+    extra: { library_mode: params.library_mode || 'auto' },
+  });
 
   let parsed: Record<string, any>;
   try {
@@ -774,6 +816,14 @@ export async function runAutoformalisation(
     prompt_version: prompt.version,
     prompt_sha256: prompt.sha256,
     prompt_text: prompt.text,
+    usage: {
+      input_tokens: inputTokens,
+      output_tokens: outputTokens,
+      thinking_tokens: thinkingTokens,
+      total_tokens: inputTokens + outputTokens + thinkingTokens,
+      estimated_cost_usd: estimatedCostUsd,
+      duration_seconds: Number(durationSeconds.toFixed(2)),
+    },
     formalisation: payload,
     ...derived,
   };

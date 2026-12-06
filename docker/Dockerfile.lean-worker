@@ -1,0 +1,74 @@
+# Isolated elan + Lean 4 + Lake + leanchecker worker container.
+# Security model:
+# - Runs non-root (uid 10001) with read-only rootfs in docker-compose.yml
+# - Attached ONLY to the air-gapped `ztproof-internal` network (no internet egress)
+# - Receives ZERO LLM API keys (GEMINI_API_KEY / ANTHROPIC_API_KEY never mounted)
+# - Authenticated exclusively via ZTPROOF_WORKER_TOKEN over internal RPC
+
+FROM ubuntu:24.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG ELAN_HOME=/opt/elan
+
+ENV ELAN_HOME=${ELAN_HOME} \
+    PATH="${ELAN_HOME}/bin:/opt/venv/bin:${PATH}" \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    ZTPROOF_SERVICE_NAME=lean-worker \
+    ZTPROOF_REQUIRE_WORKER_TOKEN=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      git \
+      libgmp10 \
+      python3 \
+      python3-pip \
+      python3-venv \
+      bubblewrap \
+      zstd \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create unprivileged worker account and writable cache directories
+RUN groupadd --gid 10001 leanworker \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin leanworker \
+    && mkdir -p /opt/elan /opt/venv /workspace /workspace/.lake \
+    && chown -R leanworker:leanworker /opt/elan /opt/venv /workspace
+
+WORKDIR /workspace
+
+# Install Python runtime & ztproof package inside an isolated venv
+COPY --chown=leanworker:leanworker pyproject.toml README.md LICENSE ./
+COPY --chown=leanworker:leanworker src ./src
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/venv/bin/pip install --no-cache-dir -e '.[web,observability]' \
+    && chown -R leanworker:leanworker /opt/venv
+
+# Copy Lean toolchain & lake manifests, then install elan + pinned toolchain as non-root
+COPY --chown=leanworker:leanworker lean-toolchain lakefile.toml lake-manifest.json ./
+COPY --chown=leanworker:leanworker lean ./lean
+COPY --chown=leanworker:leanworker problems ./problems
+COPY --chown=leanworker:leanworker batches ./batches
+COPY --chown=leanworker:leanworker canaries ./canaries
+COPY --chown=leanworker:leanworker golden ./golden
+COPY --chown=leanworker:leanworker solutions ./solutions
+COPY --chown=leanworker:leanworker prompts ./prompts
+COPY --chown=leanworker:leanworker proofs ./proofs
+
+USER leanworker
+
+# Install elan and preload the exact toolchain pinned in `lean-toolchain`
+RUN curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+      | sh -s -- -y --default-toolchain "$(cat /workspace/lean-toolchain | tr -d '[:space:]')" --no-modify-path \
+    && elan --version \
+    && lean --version \
+    && lake --version
+
+EXPOSE 5100
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+  CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5100/healthz', timeout=3)"
+
+# Single process + 8 threads keeps in-memory job state and Prometheus counters consistent
+CMD ["gunicorn", "--bind", "0.0.0.0:5100", "--workers", "1", "--threads", "8", "--timeout", "660", "--access-logfile", "-", "ztproof.lean_worker:create_worker_app()"]

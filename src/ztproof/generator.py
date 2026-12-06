@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Protocol
 
 from .prompt import Prompt
+from .telemetry import DEFAULT_TELEMETRY
 
 DEFAULT_MODEL = "claude-opus-5-5"
 DEFAULT_EFFORT = "high"
@@ -104,4 +105,18 @@ class AnthropicGenerator:
             elif message.stop_reason == "max_tokens":
                 result.error = f"the reply was cut off at {MAX_TOKENS} output tokens"
         result.seconds = time.monotonic() - start
+        DEFAULT_TELEMETRY.record_llm_usage(
+            provider="anthropic",
+            model=result.model_served or result.model_requested,
+            operation="proof_generate",
+            input_tokens=int(result.usage.get("input_tokens") or 0),
+            output_tokens=int(result.usage.get("output_tokens") or 0),
+            duration_seconds=result.seconds,
+            status="ok" if not result.error else "error",
+            extra={
+                "stop_reason": result.stop_reason,
+                "fallback_ran": result.fallback_ran,
+                "effort": result.effort,
+            },
+        )
         return result

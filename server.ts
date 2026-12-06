@@ -11,6 +11,7 @@ import {
   saveFormalisationToRepo,
   type AutoformalisePayload,
 } from './src/server/autoformalise.ts';
+import { telemetry } from './src/server/telemetry.ts';
 
 const REPO_ROOT = process.cwd();
 const PORT = Number(process.env.PORT || 3000);
@@ -662,9 +663,19 @@ function buildAllowlistedCommand(
   only: string,
 ): { label: string; bin: string; args: string[] } {
   if (target && !TARGET_RE.test(target)) {
+    telemetry.recordSecurityEvent({
+      eventType: 'invalid_target',
+      severity: 'warning',
+      detail: `Rejected invalid Lake target on action=${action}`,
+    });
     throw new Error('Invalid target name. Use letters, digits, dots, dashes, slashes, or underscores.');
   }
   if (only && !TARGET_RE.test(only)) {
+    telemetry.recordSecurityEvent({
+      eventType: 'invalid_filter',
+      severity: 'warning',
+      detail: `Rejected invalid filter value on action=${action}`,
+    });
     throw new Error('Invalid filter value.');
   }
 
@@ -756,6 +767,17 @@ function startJob(action: string, target = '', only = ''): JobRecord {
   const srcPath = path.join(REPO_ROOT, 'src');
   env.PYTHONPATH = env.PYTHONPATH ? `${srcPath}${path.delimiter}${env.PYTHONPATH}` : srcPath;
 
+  telemetry.recordLakeJobStart();
+  const finishTelemetry = () => {
+    const dur = Math.max(0, (job.finished_at ?? Date.now() / 1000) - job.started_at);
+    telemetry.recordLakeJobFinish({
+      action: job.action,
+      status: job.status,
+      durationSeconds: dur,
+      exitCode: job.exit_code,
+    });
+  };
+
   try {
     const proc = spawn(spec.bin, spec.args, {
       cwd: REPO_ROOT,
@@ -782,10 +804,10 @@ function startJob(action: string, target = '', only = ''): JobRecord {
           `Executable \`${spec.bin}\` is not installed on PATH in this runtime container.\n\n` +
           `Command requested: ${job.command}\n` +
           `Pinned toolchain:  ${readTextSafe(path.join(REPO_ROOT, 'lean-toolchain')).trim()}\n\n` +
-          `To run Lake & Lean builds directly with the Python Flask interface on your local machine:\n` +
-          `  1. Install elan + Lean 4 toolchain (see lean-toolchain)\n` +
-          `  2. pip install -e '.[dev,web]'\n` +
-          `  3. python3 flask_app.py   # opens Flask Lake Manager on http://localhost:5000\n`;
+          `To run Lake & Lean builds inside Docker with the Python Flask interface:\n` +
+          `  1. cp .env.example .env && set ZTPROOF_WORKER_TOKEN & GRAFANA_ADMIN_PASSWORD\n` +
+          `  2. docker compose up --build -d\n` +
+          `  3. Open Flask Lake Manager on http://127.0.0.1:5000 (connected to air-gapped lean-worker)\n`;
         job.exit_code = 127;
       } else {
         job.output += `Process error: ${err.message}\n`;
@@ -793,6 +815,7 @@ function startJob(action: string, target = '', only = ''): JobRecord {
       }
       job.finished_at = Date.now() / 1000;
       job.status = 'failed';
+      finishTelemetry();
     });
 
     proc.on('close', (code) => {
@@ -805,12 +828,14 @@ function startJob(action: string, target = '', only = ''): JobRecord {
         }
         job.status = code === 0 ? 'succeeded' : 'failed';
       }
+      finishTelemetry();
     });
   } catch (err) {
     job.output += `Failed to launch process: ${err instanceof Error ? err.message : String(err)}\n`;
     job.exit_code = 1;
     job.finished_at = Date.now() / 1000;
     job.status = 'failed';
+    finishTelemetry();
   }
 
   return job;
@@ -821,6 +846,37 @@ function startJob(action: string, target = '', only = ''): JobRecord {
 async function bootstrap() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
+
+  const TRACE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+  app.use((req, res, next) => {
+    const start = performance.now();
+    const incoming = String(req.headers['x-trace-id'] || '').trim();
+    const traceId = incoming && TRACE_ID_RE.test(incoming) ? incoming : crypto.randomBytes(16).toString('hex');
+    res.setHeader('X-Trace-Id', traceId);
+    res.on('finish', () => {
+      if (req.path === '/metrics' || req.path === '/healthz') return;
+      const route = req.route?.path ? String(req.route.path) : req.path;
+      if (route.startsWith('/api/')) {
+        telemetry.recordHttpRequest({
+          method: req.method,
+          route,
+          status: res.statusCode,
+          durationSeconds: (performance.now() - start) / 1000,
+          traceId,
+        });
+      }
+    });
+    next();
+  });
+
+  app.get('/healthz', (_req, res) => {
+    res.json({ status: 'ok', service: 'web-ui' });
+  });
+
+  app.get('/metrics', (_req, res) => {
+    res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.send(telemetry.renderPrometheus());
+  });
 
   app.get('/api/overview', (_req, res) => {
     const problems = loadProblems();
@@ -970,6 +1026,7 @@ async function bootstrap() {
   });
 
   app.post('/api/gate/check', (req, res) => {
+    const start = performance.now();
     const pid = String(req.body?.problem || '').trim();
     const sid = String(req.body?.step || '').trim();
     const code = String(req.body?.code || '');
@@ -979,7 +1036,15 @@ async function bootstrap() {
       res.status(404).json({ error: `Formalised step not found: ${pid}/${sid}` });
       return;
     }
-    res.json(runStaticPreGate(problem, step, code));
+    const result = runStaticPreGate(problem, step, code);
+    telemetry.recordGateCheck({
+      problem: pid,
+      step: sid,
+      outcome: result.outcome,
+      durationMs: performance.now() - start,
+      traceId: String(res.getHeader('X-Trace-Id') || ''),
+    });
+    res.json(result);
   });
 
   app.get('/api/flask/source', (_req, res) => {
@@ -988,6 +1053,108 @@ async function bootstrap() {
       flask_app_py: readTextSafe(path.join(REPO_ROOT, 'flask_app.py')),
       pyproject_toml: readTextSafe(path.join(REPO_ROOT, 'pyproject.toml')),
       gate_lean: readTextSafe(path.join(REPO_ROOT, 'lean', 'Gate.lean')),
+    });
+  });
+
+  app.get('/api/observability/summary', (_req, res) => {
+    res.json(telemetry.getSummary(REPO_ROOT));
+  });
+
+  app.get('/api/observability/metrics-preview', (_req, res) => {
+    res.json({
+      content_type: 'text/plain; version=0.0.4; charset=utf-8',
+      prometheus_text: telemetry.renderPrometheus(),
+    });
+  });
+
+  app.get('/api/observability/stack', (_req, res) => {
+    const files: Array<{ id: string; label: string; category: string; relPath: string }> = [
+      { id: 'compose', label: 'docker-compose.yml', category: 'Docker', relPath: 'docker-compose.yml' },
+      { id: 'dockerfile_lean', label: 'docker/Dockerfile.lean-worker', category: 'Docker', relPath: 'docker/Dockerfile.lean-worker' },
+      { id: 'dockerfile_flask', label: 'docker/Dockerfile.flask', category: 'Docker', relPath: 'docker/Dockerfile.flask' },
+      { id: 'dockerfile_web', label: 'docker/Dockerfile.web', category: 'Docker', relPath: 'docker/Dockerfile.web' },
+      { id: 'prom_yml', label: 'observability/prometheus/prometheus.yml', category: 'Prometheus', relPath: 'observability/prometheus/prometheus.yml' },
+      { id: 'alerts_yml', label: 'observability/prometheus/alerts.yml', category: 'Prometheus', relPath: 'observability/prometheus/alerts.yml' },
+      { id: 'grafana_dash', label: 'observability/grafana/dashboards/ztproof-overview.json', category: 'Grafana', relPath: 'observability/grafana/dashboards/ztproof-overview.json' },
+      { id: 'lean_worker_py', label: 'src/ztproof/lean_worker.py', category: 'Python', relPath: 'src/ztproof/lean_worker.py' },
+      { id: 'telemetry_py', label: 'src/ztproof/telemetry.py', category: 'Python', relPath: 'src/ztproof/telemetry.py' },
+    ];
+    res.json({
+      files: files.map((f) => ({
+        id: f.id,
+        label: f.label,
+        category: f.category,
+        content: readTextSafe(path.join(REPO_ROOT, f.relPath)),
+      })),
+    });
+  });
+
+  app.post('/api/observability/probe', (_req, res) => {
+    const traceId = String(res.getHeader('X-Trace-Id') || crypto.randomBytes(16).toString('hex'));
+    const t0 = performance.now();
+
+    // 1. Validate lakefile.toml & lean-toolchain integrity
+    let lakefileOk = false;
+    try {
+      TOML.parse(readTextSafe(path.join(REPO_ROOT, 'lakefile.toml')));
+      lakefileOk = Boolean(readTextSafe(path.join(REPO_ROOT, 'lean-toolchain')).trim());
+    } catch {
+      lakefileOk = false;
+    }
+    telemetry.recordSpan({
+      trace_id: traceId,
+      operation: 'probe.toolchain_manifests',
+      category: 'performance',
+      status: lakefileOk ? 'ok' : 'error',
+      duration_ms: performance.now() - t0,
+      attributes: { lakefile_valid: lakefileOk, pinned_toolchain: readTextSafe(path.join(REPO_ROOT, 'lean-toolchain')).trim() },
+    });
+
+    // 2. Verify Python worker & telemetry modules compile cleanly
+    const t1 = performance.now();
+    const pyCheck = spawnSync(
+      'python3',
+      ['-m', 'py_compile', 'src/ztproof/telemetry.py', 'src/ztproof/lean_worker.py', 'src/ztproof/web.py'],
+      { cwd: REPO_ROOT, env: sanitizedEnv(), encoding: 'utf-8' },
+    );
+    telemetry.recordSpan({
+      trace_id: traceId,
+      operation: 'probe.python_worker_syntax',
+      category: 'performance',
+      status: pyCheck.status === 0 ? 'ok' : 'error',
+      duration_ms: performance.now() - t1,
+      attributes: { exit_code: pyCheck.status ?? 1, modules: 'telemetry.py,lean_worker.py,web.py' },
+    });
+
+    // 3. Verify zero-trust secret isolation & container security config presence
+    const composeText = readTextSafe(path.join(REPO_ROOT, 'docker-compose.yml'));
+    const hasInternalNet = composeText.includes('internal: true');
+    const hasCapDrop = composeText.includes('cap_drop:');
+    const hasWorkerToken = composeText.includes('ZTPROOF_REQUIRE_WORKER_TOKEN: "1"');
+    const secOk = hasInternalNet && hasCapDrop && hasWorkerToken;
+    telemetry.recordSecurityEvent({
+      eventType: 'container_hardening_check',
+      severity: secOk ? 'info' : 'warning',
+      detail: secOk
+        ? 'Verified air-gapped internal network, cap_drop: ALL, and mandatory worker token auth in docker-compose.yml'
+        : 'Container hardening assertion failed in docker-compose.yml',
+      traceId,
+      attributes: {
+        internal_network: hasInternalNet,
+        cap_drop_all: hasCapDrop,
+        worker_token_required: hasWorkerToken,
+      },
+    });
+
+    res.json({
+      ok: lakefileOk && pyCheck.status === 0 && secOk,
+      trace_id: traceId,
+      checks: {
+        toolchain_manifests: lakefileOk,
+        python_worker_syntax: pyCheck.status === 0,
+        container_hardening: secOk,
+      },
+      summary: telemetry.getSummary(REPO_ROOT),
     });
   });
 

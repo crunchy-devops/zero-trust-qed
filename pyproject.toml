@@ -14,11 +14,13 @@ dependencies = ["anthropic>=2.8,<3", "pyyaml>=6"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
-web = ["flask>=3.0,<4"]
+web = ["flask>=3.0,<4", "gunicorn>=22.0,<24", "prometheus-client>=0.20,<1"]
+observability = ["prometheus-client>=0.20,<1", "gunicorn>=22.0,<24"]
 
 [project.scripts]
 ztproof = "ztproof.cli:main"
 ztproof-web = "ztproof.web:main"
+ztproof-lean-worker = "ztproof.lean_worker:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

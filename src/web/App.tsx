@@ -6,6 +6,7 @@ import {
   BookOpen,
   FileWarning,
   Server,
+  Container,
   Play,
   Menu,
   X,
@@ -27,8 +28,9 @@ import { GateWorkbenchView } from './components/GateWorkbenchView';
 import { ProblemsBatchesView } from './components/ProblemsBatchesView';
 import { CanariesSolutionsView } from './components/CanariesSolutionsView';
 import { FlaskServerView } from './components/FlaskServerView';
+import { DockerObservabilityView } from './components/DockerObservabilityView';
 
-type NavId = 'lake' | 'autoformalise' | 'gate' | 'problems' | 'canaries' | 'flask';
+type NavId = 'lake' | 'autoformalise' | 'gate' | 'problems' | 'canaries' | 'observability' | 'flask';
 
 const NAV_ITEMS: Array<{ id: NavId; label: string; icon: typeof Hammer }> = [
   { id: 'lake', label: 'Lake & Build', icon: Hammer },
@@ -36,6 +38,7 @@ const NAV_ITEMS: Array<{ id: NavId; label: string; icon: typeof Hammer }> = [
   { id: 'gate', label: 'Verification & Gate', icon: ShieldCheck },
   { id: 'problems', label: 'Problems & Batches', icon: BookOpen },
   { id: 'canaries', label: 'Canaries & Solutions', icon: FileWarning },
+  { id: 'observability', label: 'Docker & Metrics', icon: Container },
   { id: 'flask', label: 'Flask Server', icon: Server },
 ];
 
@@ -367,6 +370,8 @@ export function App() {
                   onTestInGate={(pid, sid, body) => handleOpenInGate(pid, sid, body)}
                 />
               )}
+
+              {activeNav === 'observability' && <DockerObservabilityView />}
 
               {activeNav === 'flask' && (
                 <FlaskServerView flaskSource={flaskSource} onRunJob={handleRunJob} />

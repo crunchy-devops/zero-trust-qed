@@ -1,0 +1,78 @@
+groups:
+  - name: ztproof-security-and-integrity
+    rules:
+      - alert: ZtproofArtifactTamperDetected
+        expr: increase(ztproof_security_events_total{event_type="artifact_tamper_detected"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Platform Lean artifact tampered during Stage 2 elaboration"
+          description: "SHA-256 verification detected modification of ZtPreamble.olean, ZtStatement.olean, or Gate.lean."
+
+      - alert: ZtproofWorkerAuthFailures
+        expr: increase(ztproof_security_events_total{event_type="worker_auth_rejected"}[5m]) >= 3
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Repeated unauthorized calls to lean-worker container"
+          description: "3 or more requests to lean-worker failed bearer token authentication within 5 minutes."
+
+      - alert: ZtproofPathTraversalAttempts
+        expr: increase(ztproof_security_events_total{event_type="path_traversal_blocked"}[10m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Blocked path traversal attempt on problem endpoint"
+          description: "A request attempted to escape the pinned problems/ directory boundary."
+
+      - alert: ZtproofKernelReplayFailure
+        expr: increase(ztproof_gate_verdicts_total{outcome="kernel_replay_failed"}[15m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "leanchecker rejected an already-compiled attempt"
+          description: "Possible Lean kernel bypass or corrupted .olean caught at Stage 5 replay."
+
+  - name: ztproof-tokens-and-performance
+    rules:
+      - alert: ZtproofHighTokenBurnRate
+        expr: sum(rate(ztproof_llm_tokens_total{direction="total"}[5m])) * 60 > 150000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM token consumption exceeds 150k tokens/min"
+          description: "Sustained high token burn across proof generation or autoformalisation."
+
+      - alert: ZtproofLlmErrorRateHigh
+        expr: |
+          sum(rate(ztproof_llm_requests_total{status="error"}[10m]))
+          / clamp_min(sum(rate(ztproof_llm_requests_total[10m])), 0.001) > 0.25
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 25% of LLM requests are failing"
+          description: "Check API quota, upstream availability, or model configuration."
+
+      - alert: ZtproofLeanWorkerHighMemory
+        expr: histogram_quantile(0.95, sum(rate(ztproof_gate_stage_max_rss_mb_bucket[15m])) by (le)) > 4096
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Lean 4 worker p95 RSS exceeds 4 GB"
+          description: "Consider raising mem_limit on lean-worker or lowering concurrency/maxHeartbeats."
+
+      - alert: ZtproofLeanTimeoutsSpike
+        expr: increase(ztproof_gate_verdicts_total{outcome="lean_timeout"}[15m]) >= 5
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Multiple Lean 4 verification timeouts in 15m"
+          description: "5 or more proof attempts exceeded compile or replay timeouts."

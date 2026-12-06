@@ -23,6 +23,7 @@ from pathlib import Path
 from . import lean
 from .context import sets_max_heartbeats
 from .problem import Problem, Step
+from .telemetry import DEFAULT_TELEMETRY
 
 ALLOWED_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
 # The header the platform writes above every attempt. The module comment is not
@@ -262,6 +263,11 @@ def check_attempt(
         # Verify that untrusted elaboration did not tamper with compiled platform artifacts.
         for artifact, expected_hash in pre_hashes.items():
             if not artifact.is_file() or _file_sha256(artifact) != expected_hash:
+                DEFAULT_TELEMETRY.record_security_event(
+                    event_type="artifact_tamper_detected",
+                    severity="critical",
+                    detail=f"Platform artifact modified during Stage 2 elaboration: {artifact.name}",
+                )
                 verdict.stages.append(StageResult("compile", False, compiled.process.seconds,
                                                   f"platform artifact modified during elaboration: {artifact.name}",
                                                   compiled.process.max_rss_mb))

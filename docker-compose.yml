@@ -1,0 +1,235 @@
+# Zero-Trust Proof (ztproof) Hardened Multi-Container Stack
+#
+# Quick start:
+#   1. cp .env.example .env  # set ZTPROOF_WORKER_TOKEN, GRAFANA_ADMIN_PASSWORD, and API keys
+#   2. (Optional, for Mathlib problems) fetch Mathlib olean cache via opt-in egress container:
+#        docker compose --profile cache run --rm lake-cache-init
+#   3. Launch the full stack (air-gapped lean-worker + Flask + Web UI + Prometheus + Grafana):
+#        docker compose up --build -d
+#
+# Security boundaries:
+#   - `lean-worker` runs ONLY on `ztproof-internal` (`internal: true`, zero internet egress),
+#     receives ZERO LLM API keys, drops all Linux capabilities, and enforces read-only rootfs.
+#   - `flask-web` connects to `lean-worker` using `ZTPROOF_WORKER_TOKEN` (Bearer HMAC check)
+#     and propagates `X-Trace-Id` headers for end-to-end performance & security traces.
+#   - All host port bindings default to 127.0.0.1 (loopback) to prevent accidental LAN exposure.
+
+networks:
+  ztproof-edge:
+    driver: bridge
+  ztproof-internal:
+    driver: bridge
+    internal: true
+  ztproof-cache-egress:
+    driver: bridge
+
+volumes:
+  lake-cache:
+  prometheus-data:
+  grafana-data:
+  ztproof-traces:
+
+services:
+  # ---------------------------------------------------------------------------
+  # 1. Isolated elan / Lean 4 / Lake / leanchecker Worker (AIR-GAPPED)
+  # ---------------------------------------------------------------------------
+  lean-worker:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.lean-worker
+    image: ztproof-lean-worker:0.7.1
+    container_name: ztproof-lean-worker
+    restart: unless-stopped
+    networks:
+      - ztproof-internal
+    environment:
+      ZTPROOF_SERVICE_NAME: lean-worker
+      ZTPROOF_WORKER_TOKEN: ${ZTPROOF_WORKER_TOKEN:?Set ZTPROOF_WORKER_TOKEN in .env}
+      ZTPROOF_REQUIRE_WORKER_TOKEN: "1"
+      ZTPROOF_SANDBOX: ${ZTPROOF_SANDBOX:-auto}
+      ZTPROOF_TRACE_LOG: ${ZTPROOF_TRACE_LOG:-/var/log/ztproof/lean-worker-traces.jsonl}
+    # Explicitly read-only rootfs + bounded scratch tmpfs + zero capabilities
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 6g
+    cpus: 4.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=1g
+    volumes:
+      - lake-cache:/workspace/.lake
+      - ztproof-traces:/var/log/ztproof
+      - ./problems:/workspace/problems:ro
+      - ./lakefile.toml:/workspace/lakefile.toml:ro
+      - ./lean-toolchain:/workspace/lean-toolchain:ro
+      - ./lake-manifest.json:/workspace/lake-manifest.json:ro
+
+  # ---------------------------------------------------------------------------
+  # 1b. Opt-in One-Shot Cache Warmer (ONLY service with egress to fetch Mathlib cache)
+  # Run manually: docker compose --profile cache run --rm lake-cache-init
+  # ---------------------------------------------------------------------------
+  lake-cache-init:
+    profiles: ["cache"]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.lean-worker
+    image: ztproof-lean-worker:0.7.1
+    networks:
+      - ztproof-cache-egress
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 6g
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=1g
+    volumes:
+      - lake-cache:/workspace/.lake
+    entrypoint: ["lake", "exe", "cache", "get"]
+
+  # ---------------------------------------------------------------------------
+  # 2. Python Flask Management & Verification Gateway (Connected to lean-worker)
+  # ---------------------------------------------------------------------------
+  flask-web:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.flask
+    image: ztproof-flask:0.7.1
+    container_name: ztproof-flask-web
+    restart: unless-stopped
+    depends_on:
+      lean-worker:
+        condition: service_healthy
+    networks:
+      - ztproof-edge
+      - ztproof-internal
+    ports:
+      - "127.0.0.1:5000:5000"
+    environment:
+      ZTPROOF_SERVICE_NAME: flask-web
+      ZTPROOF_LEAN_WORKER_URL: http://lean-worker:5100
+      ZTPROOF_WORKER_TOKEN: ${ZTPROOF_WORKER_TOKEN:?Set ZTPROOF_WORKER_TOKEN in .env}
+      ZTPROOF_TRACE_LOG: ${ZTPROOF_TRACE_LOG:-/var/log/ztproof/flask-traces.jsonl}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: 1.5
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=256m
+    volumes:
+      - ./problems:/workspace/problems:rw
+      - ./lakefile.toml:/workspace/lakefile.toml:rw
+      - ./lean-toolchain:/workspace/lean-toolchain:rw
+      - ./audit:/workspace/audit:rw
+      - ztproof-traces:/var/log/ztproof
+
+  # ---------------------------------------------------------------------------
+  # 3. Web Console & Gemini Autoformalisation UI
+  # ---------------------------------------------------------------------------
+  web-ui:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.web
+    image: ztproof-web-ui:0.7.1
+    container_name: ztproof-web-ui
+    restart: unless-stopped
+    depends_on:
+      flask-web:
+        condition: service_healthy
+    networks:
+      - ztproof-edge
+      - ztproof-internal
+    ports:
+      - "127.0.0.1:3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      ZTPROOF_FLASK_URL: http://flask-web:5000
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: 1.0
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    volumes:
+      - ./problems:/app/problems:rw
+      - ./audit:/app/audit:ro
+
+  # ---------------------------------------------------------------------------
+  # 4. Prometheus Metrics & Alerting
+  # ---------------------------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: ztproof-prometheus
+    restart: unless-stopped
+    depends_on:
+      - flask-web
+      - lean-worker
+      - web-ui
+    networks:
+      - ztproof-edge
+      - ztproof-internal
+    ports:
+      - "127.0.0.1:9090:9090"
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+      - "--web.enable-lifecycle"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+
+  # ---------------------------------------------------------------------------
+  # 5. Grafana Dashboards (Auto-Provisioned)
+  # ---------------------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: ztproof-grafana
+    restart: unless-stopped
+    depends_on:
+      - prometheus
+    networks:
+      - ztproof-edge
+      - ztproof-internal
+    ports:
+      - "127.0.0.1:3001:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana

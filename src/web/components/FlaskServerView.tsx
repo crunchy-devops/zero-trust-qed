@@ -9,9 +9,13 @@ interface Props {
 
 const ENDPOINTS = [
   { method: 'GET', path: '/', desc: 'Standalone HTML management dashboard served directly by Flask' },
+  { method: 'GET', path: '/healthz', desc: 'Container health probe returning Flask and lean-worker execution mode' },
+  { method: 'GET', path: '/metrics', desc: 'Prometheus OpenMetrics scrape endpoint (tokens, latency, RSS, security events)' },
+  { method: 'GET', path: '/api/metrics/summary', desc: 'Aggregated JSON telemetry summary including remote lean-worker status' },
+  { method: 'GET', path: '/api/traces', desc: 'Merged performance & security trace spans correlated via X-Trace-Id' },
   { method: 'GET', path: '/api/overview', desc: 'Toolchain binaries, pinned version, and repository counts' },
   { method: 'GET / POST', path: '/api/lake/config', desc: 'Read or save validated lakefile.toml and lean-toolchain' },
-  { method: 'GET / POST', path: '/api/jobs', desc: 'List background runs or start an allowlisted Lake/ztproof command' },
+  { method: 'GET / POST', path: '/api/jobs', desc: 'List background runs or delegate Lake/ztproof jobs to lean-worker' },
   { method: 'GET', path: '/api/jobs/<id>', desc: 'Poll status, duration, exit code, and live stdout/stderr' },
   { method: 'POST', path: '/api/jobs/<id>/cancel', desc: 'Terminate running process group with SIGKILL' },
   { method: 'GET', path: '/api/problems', desc: 'List all pinned problems, steps, context packs, and assumptions' },
@@ -19,7 +23,7 @@ const ENDPOINTS = [
   { method: 'GET', path: '/api/canaries', desc: 'List cheat canaries and verify coverage of required moves' },
   { method: 'GET', path: '/api/solutions', desc: 'List hand-written reference solutions and review metadata' },
   { method: 'POST', path: '/api/prompt', desc: 'Build fingerprinted v2 system + user prompt for any step' },
-  { method: 'POST', path: '/api/gate/check', desc: 'Run the 5-stage Lean 4 gate on an untrusted proof attempt' },
+  { method: 'POST', path: '/api/gate/check', desc: 'Run the 5-stage Lean 4 gate (delegated to lean-worker in Docker)' },
 ];
 
 export function FlaskServerView({ flaskSource, onRunJob }: Props) {

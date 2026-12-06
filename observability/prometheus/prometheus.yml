@@ -1,0 +1,38 @@
+global:
+  scrape_interval: 10s
+  evaluation_interval: 15s
+  external_labels:
+    platform: ztproof
+    environment: docker
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: ztproof-flask-web
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["flask-web:5000"]
+        labels:
+          service: flask-web
+          tier: control-plane
+
+  - job_name: ztproof-lean-worker
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["lean-worker:5100"]
+        labels:
+          service: lean-worker
+          tier: isolated-verifier
+
+  - job_name: ztproof-web-ui
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["web-ui:3000"]
+        labels:
+          service: web-ui
+          tier: frontend-autoformaliser

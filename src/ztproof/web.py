@@ -1,19 +1,17 @@
 """Flask web interface for managing Lean 4 Lake builds and ztproof workflows.
 
-Provides a local HTTP server and JSON API for running allowlisted Lake and
-ztproof commands (`lake build`, `lake exe cache get`, `lake update`,
-`lake clean`, `ztproof canaries`, `ztproof check`, `ztproof gate`, etc.),
-inspecting and editing `lakefile.toml` / `lean-toolchain`, and browsing
-pinned problems, batches, canaries, golden proofs, and reference solutions.
+Supports two execution topologies seamlessly:
+1. Containerized multi-service mode (`ZTPROOF_LEAN_WORKER_URL` set, e.g.
+   `http://lean-worker:5100` in Docker Compose): Flask stays lightweight with
+   no local Lean binaries and delegates all `lake`, `lean`, and 5-stage gate
+   work over the internal Docker network to the air-gapped `elan`/`lake`
+   worker container authenticated via `ZTPROOF_WORKER_TOKEN`.
+2. Local standalone mode (default when `ZTPROOF_LEAN_WORKER_URL` is unset):
+   runs allowlisted Lake and ztproof subprocesses locally with a stripped
+   environment free of LLM API keys.
 
-Untrusted Lean/Lake subprocesses receive a stripped environment without API
-keys, preserving ztproof's isolation boundary.
-
-Usage:
-    pip install -e '.[dev,web]'
-    ztproof-web --host 0.0.0.0 --port 5000
-    # or:
-    python3 flask_app.py
+Also exposes Prometheus `/metrics`, `/healthz`, `/api/metrics/summary`, and
+`/api/traces` with W3C-style `X-Trace-Id` propagation.
 """
 
 from __future__ import annotations
@@ -35,21 +33,35 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, Response, g, jsonify, render_template_string, request
 
 from . import __version__, autoformalise, canary, gate, lean, solutions
 from .lean import REPO_ROOT
+from .lean_worker import REMOTE_WORKER_ACTIONS, RemoteLeanWorkerClient
 from .pipeline import BATCHES_DIR, PROBLEMS_DIR
 from .problem import ProblemError, load_all, load_batches, load_problem
 from .prompt import build_prompt
+from .telemetry import DEFAULT_TELEMETRY, TelemetryRegistry
 
 _TARGET_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,120}$")
+_TRACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 _SAFE_ENV_KEYS = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "USER", "ELAN_HOME")
 
 
 def _sanitized_env() -> dict[str, str]:
-    """Subprocess environment stripped of secrets (no ANTHROPIC_API_KEY, etc.)."""
+    """Subprocess environment stripped of secrets (no ANTHROPIC_API_KEY, GEMINI_API_KEY, etc.)."""
     return {k: os.environ[k] for k in _SAFE_ENV_KEYS if k in os.environ}
+
+
+def _resolve_problem_dir(repo_root: Path, pid: str) -> Path | None:
+    """Strictly confine problem directory lookups inside `<repo_root>/problems`."""
+    if not pid or "/" in pid or "\\" in pid or ".." in pid:
+        return None
+    base = (repo_root / "problems").resolve()
+    candidate = (base / pid).resolve()
+    if candidate.parent != base:
+        return None
+    return candidate
 
 
 @dataclass
@@ -58,6 +70,7 @@ class Job:
     action: str
     label: str
     command: list[str]
+    trace_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     status: str = "running"  # running | succeeded | failed | cancelled
     started_at: float = field(default_factory=time.time)
     finished_at: float | None = None
@@ -78,23 +91,41 @@ class Job:
             "duration_seconds": round(max(0.0, end - self.started_at), 2),
             "exit_code": self.exit_code,
             "output": "".join(self.lines),
+            "execution_mode": "local",
+            "trace_id": self.trace_id,
         }
 
 
 class JobManager:
     """Thread-safe manager for allowlisted background Lake / ztproof commands."""
 
-    def __init__(self, repo_root: Path = REPO_ROOT, max_jobs: int = 40) -> None:
+    def __init__(
+        self,
+        repo_root: Path = REPO_ROOT,
+        max_jobs: int = 40,
+        telemetry: TelemetryRegistry | None = None,
+    ) -> None:
         self.repo_root = repo_root
         self.max_jobs = max_jobs
+        self.telemetry = telemetry or DEFAULT_TELEMETRY
         self._lock = threading.Lock()
         self._jobs: dict[str, Job] = {}
         self._order: list[str] = []
 
     def build_command(self, action: str, target: str = "", only: str = "") -> tuple[str, list[str]]:
         if target and not _TARGET_RE.match(target):
+            self.telemetry.record_security_event(
+                event_type="invalid_target",
+                severity="warning",
+                detail=f"Rejected target argument for action={action}",
+            )
             raise ValueError("Invalid target name; use alphanumeric characters, dots, dashes, or underscores.")
         if only and not _TARGET_RE.match(only):
+            self.telemetry.record_security_event(
+                event_type="invalid_filter",
+                severity="warning",
+                detail=f"Rejected filter argument for action={action}",
+            )
             raise ValueError("Invalid filter value.")
 
         py = sys.executable
@@ -127,9 +158,15 @@ class JobManager:
             return ("pytest -q", [py, "-m", "pytest", "-q"])
         raise ValueError(f"Unknown action: {action!r}")
 
-    def start(self, action: str, target: str = "", only: str = "") -> Job:
+    def start(self, action: str, target: str = "", only: str = "", trace_id: str | None = None) -> Job:
         label, command = self.build_command(action, target=target, only=only)
-        job = Job(id=uuid.uuid4().hex[:10], action=action, label=label, command=command)
+        job = Job(
+            id=uuid.uuid4().hex[:10],
+            action=action,
+            label=label,
+            command=command,
+            trace_id=trace_id or uuid.uuid4().hex,
+        )
         with self._lock:
             self._jobs[job.id] = job
             self._order.insert(0, job.id)
@@ -137,6 +174,7 @@ class JobManager:
                 old_id = self._order.pop()
                 self._jobs.pop(old_id, None)
 
+        self.telemetry.record_lake_job_start()
         thread = threading.Thread(target=self._run, args=(job,), daemon=True)
         thread.start()
         return job
@@ -145,6 +183,7 @@ class JobManager:
         env = _sanitized_env()
         src_dir = str(self.repo_root / "src")
         env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{env.get('PYTHONPATH', '')}".rstrip(os.pathsep)
+        start = time.monotonic()
 
         try:
             proc = subprocess.Popen(
@@ -178,7 +217,8 @@ class JobManager:
             with self._lock:
                 job.lines.append(
                     f"Executable not found: {exc.filename}\n"
-                    "Ensure elan / Lean 4 (lake, lean) is installed and on PATH.\n"
+                    "Ensure elan / Lean 4 (lake, lean) is installed and on PATH, "
+                    "or point ZTPROOF_LEAN_WORKER_URL at the Docker lean-worker container.\n"
                 )
                 job.exit_code = 127
                 job.finished_at = time.time()
@@ -189,6 +229,15 @@ class JobManager:
                 job.exit_code = 1
                 job.finished_at = time.time()
                 job.status = "failed"
+        finally:
+            self.telemetry.record_lake_job_finish(
+                action=job.action,
+                status=job.status,
+                duration_seconds=time.monotonic() - start,
+                execution_mode="local",
+                exit_code=job.exit_code,
+                trace_id=job.trace_id,
+            )
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -215,7 +264,20 @@ class JobManager:
             return job.to_dict()
 
 
-def _toolchain_status(repo_root: Path) -> dict[str, Any]:
+def _toolchain_status(
+    repo_root: Path,
+    worker: RemoteLeanWorkerClient | None = None,
+    *,
+    trace_id: str | None = None,
+) -> dict[str, Any]:
+    if worker is not None:
+        code, payload = worker.status(trace_id=trace_id)
+        if code == 200 and isinstance(payload.get("toolchain"), dict):
+            tc = dict(payload["toolchain"])
+            tc["worker_connected"] = True
+            tc["worker_url"] = worker.base_url
+            return tc
+
     toolchain_file = repo_root / "lean-toolchain"
     pinned = toolchain_file.read_text(encoding="utf-8").strip() if toolchain_file.is_file() else ""
     lake_path = shutil.which("lake")
@@ -238,6 +300,9 @@ def _toolchain_status(repo_root: Path) -> dict[str, Any]:
         "lake_cache_present": (lake_dir / "packages").is_dir(),
         "python_version": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
         "ztproof_version": __version__,
+        "execution_mode": "remote_worker_unreachable" if worker is not None else "local",
+        "worker_connected": False,
+        "worker_url": worker.base_url if worker is not None else None,
     }
 
 
@@ -262,14 +327,17 @@ _STANDALONE_HTML = """<!doctype html>
     input, textarea, select { width:100%; padding:8px 10px; border:1px solid var(--border); border-radius:7px; font-family:ui-monospace, monospace; font-size:13px; }
     pre { background:#0f172a; color:#e2e8f0; padding:14px; border-radius:8px; overflow:auto; max-height:360px; font-size:12.5px; line-height:1.5; margin:0; }
     .muted { color:var(--muted); font-size:13px; }
-    table { width:100%; border-collapse:collapse; font-size:13px; }
-    th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); }
+    a { color:var(--accent); text-decoration:none; }
   </style>
 </head>
 <body>
   <header>
     <h1>ztproof &middot; Flask Lake &amp; Verification Manager</h1>
-    <div class="muted">Toolchain: <strong id="tc">loading...</strong></div>
+    <div class="muted">
+      Toolchain: <strong id="tc">loading...</strong> &middot;
+      Mode: <strong id="mode">...</strong> &middot;
+      <a href="/metrics">Prometheus /metrics</a>
+    </div>
   </header>
   <main>
     <section class="card">
@@ -314,6 +382,7 @@ _STANDALONE_HTML = """<!doctype html>
     async function loadInit() {
       const ov = await (await fetch('/api/overview')).json();
       document.getElementById('tc').textContent = ov.toolchain.pinned_toolchain || 'unset';
+      document.getElementById('mode').textContent = ov.toolchain.execution_mode || 'local';
       const cfg = await (await fetch('/api/lake/config')).json();
       document.getElementById('lakefile').value = cfg.lakefile_toml;
       document.getElementById('toolchain').value = cfg.lean_toolchain;
@@ -360,10 +429,87 @@ _STANDALONE_HTML = """<!doctype html>
 """
 
 
-def create_app(repo_root: Path = REPO_ROOT) -> Flask:
+def create_app(
+    repo_root: Path = REPO_ROOT,
+    *,
+    worker_url: str | None = None,
+    worker_token: str | None = None,
+    telemetry: TelemetryRegistry | None = None,
+) -> Flask:
     """Create and configure the ztproof Flask management application."""
     app = Flask(__name__)
-    jobs = JobManager(repo_root=repo_root)
+    obs = telemetry or DEFAULT_TELEMETRY
+    resolved_worker_url = (
+        worker_url if worker_url is not None else (os.environ.get("ZTPROOF_LEAN_WORKER_URL") or "")
+    ).strip()
+    resolved_worker_token = (
+        worker_token if worker_token is not None else (os.environ.get("ZTPROOF_WORKER_TOKEN") or "")
+    ).strip()
+    worker = RemoteLeanWorkerClient(resolved_worker_url, token=resolved_worker_token) if resolved_worker_url else None
+
+    obs.set_service_info(
+        execution_mode="remote_lean_worker" if worker is not None else "local",
+        sandbox_mode=(os.environ.get("ZTPROOF_SANDBOX") or "auto").strip().lower(),
+    )
+    jobs = JobManager(repo_root=repo_root, telemetry=obs)
+
+    @app.before_request
+    def _before_request() -> None:
+        g.start_time = time.monotonic()
+        raw_tid = (request.headers.get("X-Trace-Id") or "").strip()
+        g.trace_id = raw_tid if (raw_tid and _TRACE_ID_RE.match(raw_tid)) else uuid.uuid4().hex
+
+    @app.after_request
+    def _after_request(response: Response) -> Response:
+        dur = time.monotonic() - getattr(g, "start_time", time.monotonic())
+        route = request.url_rule.rule if request.url_rule else request.path
+        trace_id = getattr(g, "trace_id", None)
+        obs.record_http_request(
+            method=request.method,
+            route=route,
+            status_code=response.status_code,
+            duration_seconds=dur,
+            trace_id=trace_id,
+        )
+        if trace_id:
+            response.headers["X-Trace-Id"] = trace_id
+        return response
+
+    @app.get("/healthz")
+    def healthz():
+        return jsonify({
+            "status": "ok",
+            "service": "flask-web",
+            "execution_mode": "remote_lean_worker" if worker is not None else "local",
+        })
+
+    @app.get("/metrics")
+    def metrics():
+        payload, content_type = obs.render_prometheus()
+        return Response(payload, mimetype=content_type)
+
+    @app.get("/api/metrics/summary")
+    def api_metrics_summary():
+        data = obs.summary()
+        if worker is not None:
+            code, w_payload = worker.status(trace_id=g.trace_id)
+            data["worker_connected"] = code == 200
+            if code == 200:
+                data["worker_telemetry"] = w_payload.get("telemetry")
+        return jsonify(data)
+
+    @app.get("/api/traces")
+    def api_traces():
+        limit = min(250, max(1, int(request.args.get("limit", "100"))))
+        category = request.args.get("category")
+        traces = obs.list_traces(limit=limit, category=category)
+        if worker is not None:
+            code, w_payload = worker.traces(limit=min(50, limit), trace_id=g.trace_id)
+            if code == 200 and isinstance(w_payload.get("traces"), list):
+                merged = traces + w_payload["traces"]
+                merged.sort(key=lambda item: float(item.get("started_at") or 0.0), reverse=True)
+                traces = merged[:limit]
+        return jsonify({"traces": traces})
 
     @app.get("/")
     def index():
@@ -379,7 +525,7 @@ def create_app(repo_root: Path = REPO_ROOT) -> Flask:
         manifest_file = repo_root / "lake-manifest.json"
         manifest = json.loads(manifest_file.read_text(encoding="utf-8")) if manifest_file.is_file() else {"packages": []}
         return jsonify({
-            "toolchain": _toolchain_status(repo_root),
+            "toolchain": _toolchain_status(repo_root, worker, trace_id=g.trace_id),
             "counts": {
                 "problems": len(problems),
                 "steps": sum(len(p.steps) for p in problems),
@@ -420,11 +566,17 @@ def create_app(repo_root: Path = REPO_ROOT) -> Flask:
             if not isinstance(lean_toolchain, str) or not lean_toolchain.strip() or "\n" in lean_toolchain.strip():
                 return jsonify({"error": "lean_toolchain must be a single non-empty line"}), 400
             (repo_root / "lean-toolchain").write_text(lean_toolchain.strip() + "\n", encoding="utf-8")
-        return jsonify({"saved": True, "toolchain": _toolchain_status(repo_root)})
+        return jsonify({"saved": True, "toolchain": _toolchain_status(repo_root, worker, trace_id=g.trace_id)})
 
     @app.get("/api/jobs")
     def api_list_jobs():
-        return jsonify({"jobs": jobs.list_jobs()})
+        combined = jobs.list_jobs()
+        if worker is not None:
+            code, payload = worker.list_jobs(trace_id=g.trace_id)
+            if code == 200 and isinstance(payload.get("jobs"), list):
+                combined = payload["jobs"] + combined
+                combined.sort(key=lambda j: float(j.get("started_at") or 0.0), reverse=True)
+        return jsonify({"jobs": combined[:40]})
 
     @app.post("/api/jobs")
     def api_start_job():
@@ -432,25 +584,39 @@ def create_app(repo_root: Path = REPO_ROOT) -> Flask:
         action = str(body.get("action") or "").strip()
         target = str(body.get("target") or "").strip()
         only = str(body.get("only") or "").strip()
+
+        if worker is not None and action in REMOTE_WORKER_ACTIONS:
+            with obs.trace_span("worker.dispatch_job", category="lake", trace_id=g.trace_id, attributes={"action": action}):
+                code, payload = worker.start_job(action, target=target, only=only, trace_id=g.trace_id)
+            return jsonify(payload), code
+
         try:
-            job = jobs.start(action, target=target, only=only)
+            job = jobs.start(action, target=target, only=only, trace_id=g.trace_id)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(job.to_dict()), 202
 
     @app.get("/api/jobs/<job_id>")
     def api_get_job(job_id: str):
-        job = jobs.get_job(job_id)
-        if not job:
-            return jsonify({"error": "Job not found"}), 404
-        return jsonify(job)
+        local_job = jobs.get_job(job_id)
+        if local_job:
+            return jsonify(local_job)
+        if worker is not None:
+            code, payload = worker.get_job(job_id, trace_id=g.trace_id)
+            if code == 200:
+                return jsonify(payload)
+        return jsonify({"error": "Job not found"}), 404
 
     @app.post("/api/jobs/<job_id>/cancel")
     def api_cancel_job(job_id: str):
-        job = jobs.cancel(job_id)
-        if not job:
-            return jsonify({"error": "Job not found"}), 404
-        return jsonify(job)
+        local_job = jobs.cancel(job_id)
+        if local_job:
+            return jsonify(local_job)
+        if worker is not None:
+            code, payload = worker.cancel_job(job_id, trace_id=g.trace_id)
+            if code == 200:
+                return jsonify(payload)
+        return jsonify({"error": "Job not found"}), 404
 
     @app.get("/api/problems")
     def api_problems():
@@ -561,8 +727,17 @@ def create_app(repo_root: Path = REPO_ROOT) -> Flask:
         pid = str(body.get("problem") or "").strip()
         sid = str(body.get("step") or "").strip()
         max_attempts = int(body.get("max_attempts") or 3)
+        pdir = _resolve_problem_dir(repo_root, pid)
+        if pdir is None:
+            obs.record_security_event(
+                event_type="path_traversal_blocked",
+                severity="warning",
+                detail=f"Blocked invalid problem slug in /api/prompt: {pid!r}",
+                trace_id=g.trace_id,
+            )
+            return jsonify({"error": "Invalid problem identifier."}), 400
         try:
-            problem = load_problem(repo_root / "problems" / pid)
+            problem = load_problem(pdir)
             step = problem.step(sid)
         except (ProblemError, KeyError, FileNotFoundError) as exc:
             return jsonify({"error": str(exc)}), 404
@@ -587,9 +762,32 @@ def create_app(repo_root: Path = REPO_ROOT) -> Flask:
         pid = str(body.get("problem") or "").strip()
         sid = str(body.get("step") or "").strip()
         lean_code = str(body.get("code") or "")
-        timeout = float(body.get("timeout") or 300.0)
+        timeout = min(600.0, max(5.0, float(body.get("timeout") or 300.0)))
+        pdir = _resolve_problem_dir(repo_root, pid)
+        if pdir is None:
+            obs.record_security_event(
+                event_type="path_traversal_blocked",
+                severity="critical",
+                detail=f"Blocked invalid problem slug in /api/gate/check: {pid!r}",
+                trace_id=g.trace_id,
+            )
+            return jsonify({"error": "Invalid problem identifier."}), 400
+
+        if worker is not None:
+            with obs.trace_span("worker.gate_check", category="gate", trace_id=g.trace_id, attributes={"problem": pid, "step": sid}):
+                code, payload = worker.gate_check(pid, sid, lean_code, timeout=timeout, trace_id=g.trace_id)
+            if code == 200 and isinstance(payload, dict) and payload.get("outcome"):
+                obs.record_gate_verdict(
+                    problem=pid,
+                    step=sid,
+                    outcome=str(payload["outcome"]),
+                    stages=payload.get("stages") or [],
+                    trace_id=g.trace_id,
+                )
+            return jsonify(payload), code
+
         try:
-            problem = load_problem(repo_root / "problems" / pid)
+            problem = load_problem(pdir)
             step = problem.step(sid)
         except (ProblemError, KeyError, FileNotFoundError) as exc:
             return jsonify({"error": str(exc)}), 404
@@ -602,7 +800,15 @@ def create_app(repo_root: Path = REPO_ROOT) -> Flask:
                     Path(tmp),
                     gate.GateConfig(compile_timeout=timeout, check_timeout=timeout),
                 )
-            return jsonify(verdict.to_json())
+            data = verdict.to_json()
+            obs.record_gate_verdict(
+                problem=problem.id,
+                step=step.id,
+                outcome=verdict.outcome,
+                stages=data.get("stages", []),
+                trace_id=g.trace_id,
+            )
+            return jsonify(data)
         except lean.ToolchainError as exc:
             return jsonify({"error": str(exc), "outcome": gate.INFRASTRUCTURE}), 503
 

@@ -220,6 +220,14 @@ export interface AutoformaliseResponse {
   prompt_version: string;
   prompt_sha256: string;
   prompt_text: string;
+  usage?: {
+    input_tokens: number;
+    output_tokens: number;
+    thinking_tokens: number;
+    total_tokens: number;
+    estimated_cost_usd: number;
+    duration_seconds: number;
+  };
   formalisation: AutoformalisePayload;
   zt_preamble_lean: string;
   zt_statement_lean: string;
@@ -228,4 +236,64 @@ export interface AutoformaliseResponse {
   context_yaml: string;
   audit_findings: AuditFinding[];
 }
+
+export interface TraceSpanRecord {
+  trace_id: string;
+  span_id: string;
+  service: string;
+  operation: string;
+  category: 'performance' | 'security' | 'llm' | 'gate' | 'lake' | 'http';
+  status: 'ok' | 'error' | 'denied';
+  started_at: number;
+  duration_ms: number;
+  attributes: Record<string, string | number | boolean | null>;
+}
+
+export interface ModelTokenSummary {
+  provider: string;
+  model: string;
+  input: number;
+  output: number;
+  thinking: number;
+  total: number;
+  requests: number;
+  cost_usd: number;
+}
+
+export interface ObservabilitySummary {
+  service: string;
+  uptime_seconds: number;
+  memory_rss_mb: number;
+  tokens: {
+    input: number;
+    output: number;
+    thinking: number;
+    total: number;
+  };
+  estimated_cost_usd: number;
+  models: ModelTokenSummary[];
+  llm_requests: number;
+  http_requests: number;
+  lake_jobs_total: number;
+  lake_jobs_active: number;
+  gate_verdicts: Record<string, number>;
+  security_events_total: number;
+  security_events_by_type: Record<string, number>;
+  audit_history: {
+    runs_scanned: number;
+    audit_attempts: number;
+    audit_input_tokens: number;
+    audit_output_tokens: number;
+    audit_outcomes: Record<string, number>;
+  };
+  traces: TraceSpanRecord[];
+}
+
+export interface StackConfigFile {
+  id: string;
+  label: string;
+  category: string;
+  content: string;
+}
+
 

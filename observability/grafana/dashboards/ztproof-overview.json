@@ -1,0 +1,183 @@
+{
+  "uid": "ztproof-observability-overview",
+  "title": "ztproof — Tokens, Lean 4 Worker Performance & Security",
+  "tags": ["ztproof", "lean4", "tokens", "security", "prometheus"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Total LLM Tokens",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ztproof-prometheus" },
+      "targets": [
+        {
+          "expr": "sum(ztproof_llm_tokens_total{direction=\"total\"}) or vector(0)",
+          "legendFormat": "Tokens",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 } }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Estimated LLM Spend (USD)",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ztproof-prometheus" },
+      "targets": [
+        {
+          "expr": "sum(ztproof_llm_estimated_cost_usd_total) or vector(0)",
+          "legendFormat": "USD",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 4 } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Active Lake / Lean Jobs",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ztproof-prometheus" },
+      "targets": [
+        {
+          "expr": "sum(ztproof_lake_jobs_active) or vector(0)",
+          "legendFormat": "Active",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Security Boundary Events",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "ztproof-prometheus" },
+      "targets": [
+        {
+          "expr": "sum(ztproof_security_events_total) or vector(0)",
+          "legendFormat": "Events",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 1 },
+              { "color": "red", "value": 5 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Token Throughput by Model & Direction (tokens/min)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "ztproof-prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (model, direction) (rate(ztproof_llm_tokens_total{direction!=\"total\"}[5m])) * 60",
+          "legendFormat": "{{model}} ({{direction}})",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short" } }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "LLM Request Latency p50 / p95 (seconds)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "ztproof-prometheus" },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.50, sum by (le, model) (rate(ztproof_llm_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p50 {{model}}",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, model) (rate(ztproof_llm_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "p95 {{model}}",
+          "refId": "B"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "5-Stage Gate Duration p95 by Stage (seconds)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "ztproof-prometheus" },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, stage) (rate(ztproof_gate_stage_duration_seconds_bucket[10m])))",
+          "legendFormat": "{{stage}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Lean Worker Peak RSS Memory p95 (MB)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "ztproof-prometheus" },
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, stage) (rate(ztproof_gate_stage_max_rss_mb_bucket[10m])))",
+          "legendFormat": "{{stage}} p95 MB",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": { "defaults": { "unit": "decmbytes" } }
+    },
+    {
+      "id": 9,
+      "type": "barchart",
+      "title": "Gate Verification Verdicts by Outcome",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 20 },
+      "datasource": { "type": "prometheus", "uid": "ztproof-prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (outcome) (ztproof_gate_verdicts_total)",
+          "legendFormat": "{{outcome}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Security Events & HTTP Latency p95 Across Services",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 20 },
+      "datasource": { "type": "prometheus", "uid": "ztproof-prometheus" },
+      "targets": [
+        {
+          "expr": "sum by (event_type, severity) (increase(ztproof_security_events_total[5m]))",
+          "legendFormat": "sec:{{event_type}} ({{severity}})",
+          "refId": "A"
+        },
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, service) (rate(ztproof_http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "http p95 {{service}} (s)",
+          "refId": "B"
+        }
+      ]
+    }
+  ]
+}
