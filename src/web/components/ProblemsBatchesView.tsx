@@ -6,9 +6,10 @@ interface Props {
   problems: ProblemItem[];
   batches: BatchItem[];
   onOpenInGate: (problemId: string, stepId: string) => void;
+  onAutoformalise: (problemId: string, stepId: string) => void;
 }
 
-export function ProblemsBatchesView({ problems, batches, onOpenInGate }: Props) {
+export function ProblemsBatchesView({ problems, batches, onOpenInGate, onAutoformalise }: Props) {
   const [mode, setMode] = useState<'problems' | 'batches'>('problems');
   const [query, setQuery] = useState('');
   const [expandedId, setExpandedId] = useState<string | null>(problems[0]?.id ?? null);
@@ -173,13 +174,22 @@ export function ProblemsBatchesView({ problems, batches, onOpenInGate }: Props) 
                                 {s.reviewed_by || 'Not reviewed'}
                               </td>
                               <td className="py-3 pl-3 pr-4 text-right whitespace-nowrap">
-                                {s.formalised && (
+                                {s.formalised ? (
                                   <button
                                     type="button"
                                     onClick={() => onOpenInGate(p.id, s.id)}
                                     className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-700 font-medium cursor-pointer"
                                   >
                                     Open in Gate
+                                    <ArrowUpRight className="w-3.5 h-3.5" />
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => onAutoformalise(p.id, s.id)}
+                                    className="inline-flex items-center gap-1 text-slate-700 hover:text-blue-600 font-medium cursor-pointer"
+                                  >
+                                    Autoformalise
                                     <ArrowUpRight className="w-3.5 h-3.5" />
                                   </button>
                                 )}

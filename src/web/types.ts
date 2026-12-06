@@ -161,3 +161,71 @@ export interface FlaskSourceResponse {
   pyproject_toml: string;
   gate_lean: string;
 }
+
+export interface AuditFinding {
+  severity: 'error' | 'warning' | 'pass';
+  code: string;
+  message: string;
+}
+
+export interface TranslationClause {
+  informal_clause: string;
+  lean_expression: string;
+  role: string;
+  comment: string;
+}
+
+export interface SemanticCaveat {
+  severity: 'info' | 'warning';
+  title: string;
+  detail: string;
+}
+
+export interface FormalAssumption {
+  name: string;
+  stands_for: string;
+  how_to_use: string;
+}
+
+export interface AutoformalisePayload {
+  problem_id: string;
+  step_id: string;
+  title: string;
+  source: string;
+  status: 'known' | 'open' | 'control';
+  level: string;
+  field: string;
+  informal: string;
+  step_informal: string;
+  locator: string;
+  part: string;
+  imports: string[];
+  preamble: string;
+  theorem_name: string;
+  signature: string;
+  annotated_lean: string;
+  translation_breakdown: TranslationClause[];
+  semantic_caveats: SemanticCaveat[];
+  assumptions: FormalAssumption[];
+  conventions: string[];
+  not_in_mathlib: string[];
+  back_translation: string;
+  review_checklist: string[];
+  formalised_by: string;
+  reviewed_by: string;
+}
+
+export interface AutoformaliseResponse {
+  model: string;
+  prompt_version: string;
+  prompt_sha256: string;
+  prompt_text: string;
+  formalisation: AutoformalisePayload;
+  zt_preamble_lean: string;
+  zt_statement_lean: string;
+  statement_sha256: string;
+  problem_toml: string;
+  context_yaml: string;
+  audit_findings: AuditFinding[];
+}
+

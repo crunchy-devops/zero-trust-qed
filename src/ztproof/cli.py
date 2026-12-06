@@ -346,6 +346,38 @@ def cmd_gate(args: argparse.Namespace) -> int:
     return 0 if verdict.accepted else 1
 
 
+def cmd_autoformalise_prompt(args: argparse.Namespace) -> int:
+    """Render the fingerprinted v2 autoformalisation prompt for a math problem or unformalised step."""
+    from .autoformalise import build_autoformalise_prompt
+
+    informal = args.informal or ""
+    title = args.title or ""
+    source = args.source or ""
+    if args.problem:
+        prob = load_problem(Path(args.problems) / args.problem)
+        title = title or prob.title
+        source = source or prob.source
+        if args.step:
+            st = prob.step(args.step)
+            informal = informal or st.informal
+        else:
+            informal = informal or prob.informal
+    if not informal.strip():
+        raise ProblemError("provide --informal text or --problem [--step]")
+    pr = build_autoformalise_prompt(
+        informal,
+        title=title,
+        source=source,
+        library_mode=args.library,
+        level=args.level or "",
+        field=args.field or "",
+        extra_notes=args.notes or "",
+    )
+    print(pr.text)
+    print(f"<!-- autoformalise prompt {pr.version}, SHA-256 {pr.sha256} -->")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ztproof", description=__doc__)
     parser.add_argument("--version", action="version", version=f"ztproof {__version__}")
@@ -415,6 +447,18 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--problem", required=True)
     g.add_argument("--step", required=True)
     g.add_argument("--file", required=True)
+    af = add("autoformalise-prompt", cmd_autoformalise_prompt,
+             "print the fingerprinted v2 prompt for translating an informal math problem into Lean 4")
+    af.add_argument("--problems", default=str(PROBLEMS_DIR))
+    af.add_argument("--problem", help="load informal statement from an existing problem id")
+    af.add_argument("--step", help="optional step id within --problem")
+    af.add_argument("--informal", help="informal mathematical statement text")
+    af.add_argument("--title", default="")
+    af.add_argument("--source", default="")
+    af.add_argument("--library", choices=["auto", "core", "mathlib"], default="auto")
+    af.add_argument("--level", default="")
+    af.add_argument("--field", default="")
+    af.add_argument("--notes", default="")
 
     args = parser.parse_args(argv)
     try:

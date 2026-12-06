@@ -37,7 +37,7 @@ from typing import Any
 
 from flask import Flask, jsonify, render_template_string, request
 
-from . import __version__, canary, gate, lean, solutions
+from . import __version__, autoformalise, canary, gate, lean, solutions
 from .lean import REPO_ROOT
 from .pipeline import BATCHES_DIR, PROBLEMS_DIR
 from .problem import ProblemError, load_all, load_batches, load_problem
@@ -605,6 +605,97 @@ def create_app(repo_root: Path = REPO_ROOT) -> Flask:
             return jsonify(verdict.to_json())
         except lean.ToolchainError as exc:
             return jsonify({"error": str(exc), "outcome": gate.INFRASTRUCTURE}), 503
+
+    @app.post("/api/autoformalise/prompt")
+    def api_autoformalise_prompt():
+        body = request.get_json(silent=True) or {}
+        informal = str(body.get("informal") or "").strip()
+        if not informal:
+            return jsonify({"error": "informal statement is required"}), 400
+        pr = autoformalise.build_autoformalise_prompt(
+            informal,
+            title=str(body.get("title") or ""),
+            source=str(body.get("source") or ""),
+            library_mode=str(body.get("library_mode") or "auto"),
+            level=str(body.get("level") or ""),
+            field=str(body.get("field") or ""),
+            extra_notes=str(body.get("extra_notes") or ""),
+            root=repo_root,
+        )
+        return jsonify({"version": pr.version, "sha256": pr.sha256, "prompt": pr.text})
+
+    @app.post("/api/autoformalise/save")
+    def api_autoformalise_save():
+        body = request.get_json(silent=True) or {}
+        pid = str(body.get("problem_id") or "").strip()
+        sid = str(body.get("step_id") or "main").strip()
+        theorem_name = str(body.get("theorem_name") or "").strip()
+        signature = str(body.get("signature") or "").strip()
+        imports = [str(x).strip() for x in (body.get("imports") or []) if str(x).strip()]
+        preamble = str(body.get("preamble") or "")
+        reviewed_by = str(body.get("reviewed_by") or "")
+        findings = autoformalise.audit_formalisation(
+            problem_id=pid,
+            step_id=sid,
+            theorem_name=theorem_name,
+            signature=signature,
+            imports=imports,
+            preamble=preamble,
+            reviewed_by=reviewed_by,
+            root=repo_root,
+        )
+        errors = [f.message for f in findings if f.severity == "error"]
+        if errors:
+            return jsonify({"error": "; ".join(errors), "findings": [f.__dict__ for f in findings]}), 400
+        toml_text = autoformalise.render_problem_toml(
+            problem_id=pid,
+            title=str(body.get("title") or pid),
+            source=str(body.get("source") or "Autoformalised via ztproof"),
+            status=str(body.get("status") or "known"),
+            informal=str(body.get("informal") or ""),
+            imports=imports,
+            preamble=preamble,
+            step_id=sid,
+            step_informal=str(body.get("step_informal") or body.get("informal") or ""),
+            theorem_name=theorem_name,
+            signature=signature,
+            formalised_by=str(body.get("formalised_by") or "autoformaliser"),
+            reviewed_by=reviewed_by,
+            locator=str(body.get("locator") or ""),
+            part=str(body.get("part") or ""),
+        )
+        ctx_yaml = None
+        if body.get("include_context"):
+            ctx_yaml = autoformalise.render_context_yaml(
+                problem_id=pid,
+                informal=str(body.get("informal") or ""),
+                level=str(body.get("level") or ""),
+                field=str(body.get("field") or ""),
+                source=str(body.get("source") or ""),
+                imports=imports,
+                conventions=[str(x) for x in (body.get("conventions") or [])],
+                assumptions=list(body.get("assumptions") or []),
+                not_in_mathlib=[str(x) for x in (body.get("not_in_mathlib") or [])],
+                root=repo_root,
+            )
+        try:
+            saved_path = autoformalise.save_new_problem(
+                problem_id=pid,
+                problem_toml=toml_text,
+                context_yaml=ctx_yaml,
+                problems_dir=repo_root / "problems",
+            )
+        except FileExistsError as exc:
+            return jsonify({"error": str(exc)}), 409
+        except ProblemError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({
+            "saved": True,
+            "problem_id": pid,
+            "step_id": sid,
+            "path": str(saved_path.relative_to(repo_root)),
+            "findings": [f.__dict__ for f in findings],
+        }), 201
 
     return app
 

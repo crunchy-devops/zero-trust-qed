@@ -5,6 +5,12 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import express from 'express';
 import * as TOML from 'smol-toml';
 import YAML from 'yaml';
+import {
+  buildDerivedArtifacts,
+  runAutoformalisation,
+  saveFormalisationToRepo,
+  type AutoformalisePayload,
+} from './src/server/autoformalise.ts';
 
 const REPO_ROOT = process.cwd();
 const PORT = Number(process.env.PORT || 3000);
@@ -984,6 +990,89 @@ async function bootstrap() {
       gate_lean: readTextSafe(path.join(REPO_ROOT, 'lean', 'Gate.lean')),
     });
   });
+
+  app.post('/api/autoformalise', async (req, res) => {
+    const body = req.body || {};
+    const informal = String(body.informal || '').trim();
+    if (!informal) {
+      res.status(400).json({ error: 'Please enter an informal mathematical statement to translate.' });
+      return;
+    }
+    if (informal.length > 16_000) {
+      res.status(400).json({ error: 'Informal statement exceeds the 16,000 character limit.' });
+      return;
+    }
+    const libraryMode = String(body.library_mode || 'auto').trim();
+    if (!['auto', 'core', 'mathlib'].includes(libraryMode)) {
+      res.status(400).json({ error: 'library_mode must be auto, core, or mathlib.' });
+      return;
+    }
+    try {
+      const result = await runAutoformalisation(REPO_ROOT, {
+        informal,
+        title: String(body.title || ''),
+        source: String(body.source || ''),
+        locator: String(body.locator || ''),
+        part: String(body.part || ''),
+        library_mode: libraryMode,
+        level: String(body.level || ''),
+        field: String(body.field || ''),
+        extra_notes: String(body.extra_notes || ''),
+        target_problem_id: body.target_problem_id ? String(body.target_problem_id) : undefined,
+        target_step_id: body.target_step_id ? String(body.target_step_id) : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      const status = (err as Error & { statusCode?: number }).statusCode || 500;
+      res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/autoformalise/audit', (req, res) => {
+    const payload = req.body?.formalisation as AutoformalisePayload | undefined;
+    if (!payload || typeof payload !== 'object') {
+      res.status(400).json({ error: 'Missing formalisation payload.' });
+      return;
+    }
+    res.json(buildDerivedArtifacts(REPO_ROOT, payload));
+  });
+
+  app.post('/api/autoformalise/save', (req, res) => {
+    const mode = req.body?.mode === 'update_step' ? 'update_step' : 'new';
+    const includeContext = Boolean(req.body?.include_context);
+    const payload = req.body?.formalisation as AutoformalisePayload | undefined;
+    if (!payload || typeof payload !== 'object') {
+      res.status(400).json({ error: 'Missing formalisation payload.' });
+      return;
+    }
+    try {
+      const result = saveFormalisationToRepo(REPO_ROOT, {
+        mode,
+        payload,
+        include_context: includeContext,
+      });
+      res.status(201).json({ saved: true, ...result });
+    } catch (err) {
+      const e = err as Error & { statusCode?: number; findings?: unknown };
+      res.status(e.statusCode || 400).json({
+        error: e.message || 'Failed to save formalisation.',
+        findings: e.findings,
+      });
+    }
+  });
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use(
+    '/api',
+    (err: Error & { status?: number; statusCode?: number }, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+      const rawStatus = err.statusCode || err.status || 500;
+      const safeStatus = rawStatus === 502 || rawStatus === 503 || rawStatus === 504 ? 500 : rawStatus;
+      res.status(safeStatus).json({ error: err.message || 'Internal server error.' });
+    },
+  );
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

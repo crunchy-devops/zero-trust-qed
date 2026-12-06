@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Hammer,
+  Languages,
   ShieldCheck,
   BookOpen,
   FileWarning,
@@ -21,15 +22,17 @@ import type {
   SolutionItem,
 } from './types';
 import { LakeBuildView } from './components/LakeBuildView';
+import { AutoformaliseView } from './components/AutoformaliseView';
 import { GateWorkbenchView } from './components/GateWorkbenchView';
 import { ProblemsBatchesView } from './components/ProblemsBatchesView';
 import { CanariesSolutionsView } from './components/CanariesSolutionsView';
 import { FlaskServerView } from './components/FlaskServerView';
 
-type NavId = 'lake' | 'gate' | 'problems' | 'canaries' | 'flask';
+type NavId = 'lake' | 'autoformalise' | 'gate' | 'problems' | 'canaries' | 'flask';
 
 const NAV_ITEMS: Array<{ id: NavId; label: string; icon: typeof Hammer }> = [
   { id: 'lake', label: 'Lake & Build', icon: Hammer },
+  { id: 'autoformalise', label: 'Autoformalise', icon: Languages },
   { id: 'gate', label: 'Verification & Gate', icon: ShieldCheck },
   { id: 'problems', label: 'Problems & Batches', icon: BookOpen },
   { id: 'canaries', label: 'Canaries & Solutions', icon: FileWarning },
@@ -58,6 +61,11 @@ export function App() {
     problemId: string;
     stepId: string;
     code?: string;
+  } | null>(null);
+
+  const [autoformaliseTarget, setAutoformaliseTarget] = useState<{
+    problemId: string;
+    stepId: string;
   } | null>(null);
 
   const refreshJobs = useCallback(async () => {
@@ -159,6 +167,20 @@ export function App() {
   const handleOpenInGate = (problemId: string, stepId: string, code?: string) => {
     setGateSelection({ problemId, stepId, code });
     setActiveNav('gate');
+  };
+
+  const handleOpenInAutoformalise = (problemId: string, stepId: string) => {
+    setAutoformaliseTarget({ problemId, stepId });
+    setActiveNav('autoformalise');
+  };
+
+  const handleProblemsRefresh = async () => {
+    const [ov, pr] = await Promise.all([
+      fetch('/api/overview').then((r) => r.json()),
+      fetch('/api/problems').then((r) => r.json()),
+    ]);
+    setOverview(ov);
+    setProblems(pr.problems || []);
   };
 
   const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeNav) ?? NAV_ITEMS[0];
@@ -310,6 +332,15 @@ export function App() {
                 />
               )}
 
+              {activeNav === 'autoformalise' && (
+                <AutoformaliseView
+                  problems={problems}
+                  initialTarget={autoformaliseTarget}
+                  onProblemSaved={handleProblemsRefresh}
+                  onOpenInGate={handleOpenInGate}
+                />
+              )}
+
               {activeNav === 'gate' && (
                 <GateWorkbenchView
                   problems={problems}
@@ -323,6 +354,7 @@ export function App() {
                   problems={problems}
                   batches={batches}
                   onOpenInGate={(pid, sid) => handleOpenInGate(pid, sid)}
+                  onAutoformalise={(pid, sid) => handleOpenInAutoformalise(pid, sid)}
                 />
               )}
 
