@@ -111,15 +111,146 @@ Two differences from the book's example are worth knowing. There, the canary "pr
 
 Canaries show that the gate stops the cheats somebody thought of. They say nothing about the ones nobody did, which is why `leanchecker` and the allow-list do not depend on a list of known tricks.
 
-## Quick start
+## Quick start (from scratch)
 
-You need Python 3.11 or later and the Lean toolchain named in `lean-toolchain`, installed with [elan](https://github.com/leanprover/elan).
+You can run the platform either as a **hardened multi-container Docker stack** (recommended — installs `elan`, `lake`, `lean`, and `leanchecker` inside an isolated air-gapped container wired to Flask, the Web UI, Prometheus, and Grafana) or **directly on your local machine**.
+
+---
+
+### Option 1: Docker Compose stack (recommended)
+
+**Prerequisites:** Docker Engine and Docker Compose v2 (`docker compose version`). No local Lean or Python installation is required.
+
+#### 1. Clone and configure environment secrets
 
 ```bash
-pip install -e '.[dev]'
-lake exe cache get        # fetches the Mathlib build; a few minutes, once
+git clone <repository-url>
+cd zero-trust-qed
+cp .env.example .env
+```
 
-pytest -q                 # the gate against its own cheats
+Generate a random bearer token for internal `flask-web` → `lean-worker` authentication and edit `.env`:
+
+```bash
+python3 -c "import secrets; print('ZTPROOF_WORKER_TOKEN=' + secrets.token_hex(32))"
+```
+
+Populate `.env` with:
+* `ZTPROOF_WORKER_TOKEN` — required; authenticates Flask requests to the isolated Lean worker.
+* `GRAFANA_ADMIN_PASSWORD` — required; password for Grafana (`GRAFANA_ADMIN_USER` defaults to `admin`).
+* `GEMINI_API_KEY` — optional; enables live informal-to-Lean 4 autoformalisation in the Web UI.
+* `ANTHROPIC_API_KEY` — optional; enables Claude proof generation runs.
+
+> **Security boundary:** `GEMINI_API_KEY` and `ANTHROPIC_API_KEY` are never passed to the `lean-worker` container. `lean-worker` runs as a non-root user (`uid 10001`) with a read-only root filesystem, `cap_drop: [ALL]`, and is attached exclusively to the `ztproof-internal` (`internal: true`) network with zero outbound internet access.
+
+#### 2. (Optional) Pre-fetch the Mathlib `.olean` cache
+
+Because `lean-worker` is air-gapped at runtime, problems that import Mathlib need the compiled `.olean` cache warmed once via the opt-in one-shot cache container:
+
+```bash
+docker compose --profile cache run --rm lake-cache-init
+```
+
+Skip this step if you are only running Core Lean problems (`golden-core`, `training-1-a-level`, `training-2-first-year`, `cgp-a-level-proof`).
+
+#### 3. Build and start all services
+
+```bash
+docker compose up --build -d
+```
+
+The first build installs `elan` and the exact Lean 4 toolchain pinned in `lean-toolchain` inside `lean-worker`. Check container health with:
+
+```bash
+docker compose ps
+docker compose logs -f flask-web lean-worker
+```
+
+#### 4. Open the interfaces (bound to `127.0.0.1` by default)
+
+| Service | URL | Purpose |
+| --- | --- | --- |
+| **Web Workbench & Autoformalise UI** | `http://127.0.0.1:3000` | Lake builds, Autoformalise (informal math → Lean 4), Gate workbench, Problems/Canaries, live **Docker & Metrics** traces |
+| **Python Flask Lake Manager** | `http://127.0.0.1:5000` | Standalone Flask UI & REST API delegating Lake/Lean/Gate commands to `lean-worker` |
+| **Prometheus** | `http://127.0.0.1:9090` | Scrapes `/metrics` from `flask-web:5000`, `lean-worker:5100`, and `web-ui:3000` + evaluates security/token alerts |
+| **Grafana** | `http://127.0.0.1:3001` | Auto-provisioned **ztproof** dashboard tracking LLM tokens, estimated USD spend, 5-stage gate latency/peak RSS, and security events |
+
+To stop the stack (preserving the `lake-cache`, `prometheus-data`, and `grafana-data` volumes):
+
+```bash
+docker compose down
+```
+
+---
+
+### Option 2: Local installation (without Docker)
+
+#### A. Install Python, `elan`, and Lean 4
+
+You need **Python 3.11+**, **Node.js 22+** (for the React Web UI), and **[elan](https://github.com/leanprover/elan)** to install the pinned Lean toolchain from `lean-toolchain`:
+
+```bash
+# 1. Install elan (if not already installed)
+curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y
+export PATH="$HOME/.elan/bin:$PATH"
+
+# 2. Verify Lean & Lake pick up the toolchain pinned in lean-toolchain
+lean --version
+lake --version
+
+# 3. Create a Python virtualenv and install ztproof + Flask + Prometheus metrics
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e '.[dev,web,observability]'
+
+# 4. (Optional, for Mathlib problems) Fetch precompiled Mathlib cache once
+lake exe cache get
+```
+
+#### B. Start the Python Flask interface
+
+```bash
+# Run Flask locally (executes local lake/lean with a secret-stripped env)
+python3 flask_app.py
+# or:
+ztproof-web --host 127.0.0.1 --port 5000
+```
+
+Open `http://127.0.0.1:5000` (Prometheus metrics are served at `http://127.0.0.1:5000/metrics`, traces at `/api/traces`).
+
+To run the isolated Lean worker daemon separately on your machine and connect Flask to it:
+
+```bash
+export ZTPROOF_WORKER_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+
+# Terminal 1 — Lean worker (no API keys in this shell)
+ZTPROOF_REQUIRE_WORKER_TOKEN=1 ztproof-lean-worker --host 127.0.0.1 --port 5100
+
+# Terminal 2 — Flask connected to the worker
+ZTPROOF_LEAN_WORKER_URL=http://127.0.0.1:5100 ztproof-web --host 127.0.0.1 --port 5000
+```
+
+#### C. Start the Web Workbench & Autoformalisation UI
+
+```bash
+npm install
+export GEMINI_API_KEY="your-gemini-api-key"   # required only for live Autoformalise translations
+npm run dev                                   # starts Express + Vite on http://localhost:3000
+```
+
+For a production build:
+
+```bash
+npm run build
+npm start
+```
+
+---
+
+### Option 3: Core CLI verification & calibration commands
+
+```bash
+pytest -q                 # gate unit tests, telemetry, worker auth, and config checks
 ztproof canaries          # every canary is rejected, each for its own reason
 ztproof problems          # what is pinned, and what has been reviewed
 ztproof check             # every pinned statement elaborates
@@ -127,16 +258,20 @@ ztproof golden            # the golden set's reference proofs pass the gate
 ztproof solutions         # the training ladder's reference solutions pass the gate
 ztproof recheck           # every accepted proof still passes
 
-# The exact prompt for one claim, without asking anybody:
+# Build the exact prompt for one claim, without calling a model:
 ztproof prompt --problem fermat-three --step main --max-attempts 8
 
-# One Lean file through the gate, by hand:
+# Build an autoformalisation prompt from an informal math statement:
+ztproof autoformalise-prompt --informal "For every integer n, 6 divides n^3 - n." --library-mode core
+
+# Send one Lean file through the 5-stage gate by hand:
 ztproof gate --problem golden-core --step sum_odds --file my_attempt.lean
 
-# Stage 0, locally. Needs ANTHROPIC_API_KEY and spends real tokens:
+# Stage 0 calibration locally (requires ANTHROPIC_API_KEY and spends real tokens):
 ztproof run --batch golden --run-id my-calibration
 ztproof calibrate --run audit/runs/my-calibration
 ```
+
 
 ## Stage 0: calibration on a golden set
 

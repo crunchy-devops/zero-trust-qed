@@ -339,6 +339,7 @@ export function App() {
                 <AutoformaliseView
                   problems={problems}
                   initialTarget={autoformaliseTarget}
+                  leanToolchain={overview?.toolchain.pinned_toolchain}
                   onProblemSaved={handleProblemsRefresh}
                   onOpenInGate={handleOpenInGate}
                 />

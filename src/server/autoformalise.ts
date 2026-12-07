@@ -171,6 +171,12 @@ export function getPinnedToolchain(repoRoot: string): { lean: string; mathlib: s
   return { lean, mathlib, manifestPackages };
 }
 
+export function unwrapLatexFence(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:latex|tex)?\s*\n([\s\S]*?)\n?```$/i);
+  return (fenced ? fenced[1] : trimmed).trim();
+}
+
 export function buildAutoformalisePrompt(
   repoRoot: string,
   params: {
@@ -187,18 +193,25 @@ export function buildAutoformalisePrompt(
   const { lean } = getPinnedToolchain(repoRoot);
   const modeLabels: Record<string, string> = {
     core: 'Core Lean only (no Mathlib imports; imports MUST be [])',
-    mathlib: 'Mathlib allowed (import minimal accurate Mathlib modules)',
-    auto: 'Auto (prefer Core Lean for elementary claims; use minimal Mathlib imports when needed)',
+    mathlib: 'Mathlib (import Mathlib or minimal accurate Mathlib modules)',
+    auto: 'Auto (prefer Core Lean for elementary claims; use Mathlib when needed)',
   };
-  const mode = params.library_mode || 'auto';
+  const directiveLabels: Record<string, string> = {
+    core: 'Core Lean 4 only (no Mathlib imports)',
+    mathlib: 'Mathlib',
+    auto: 'Mathlib (or Core Lean 4 for elementary claims)',
+  };
+  const mode = params.library_mode || 'mathlib';
+  const cleanLatex = unwrapLatexFence(params.informal);
   const values: Record<string, string> = {
     lean_version: lean,
     library_mode: modeLabels[mode] || mode,
+    library_directive: directiveLabels[mode] || 'Mathlib',
     title: (params.title || '').trim() || '(untitled mathematical claim)',
     source: (params.source || '').trim() || '(user-supplied problem)',
     level: (params.level || '').trim() || 'unspecified',
     field: (params.field || '').trim() || 'mathematics',
-    informal: params.informal.trim(),
+    informal: cleanLatex,
     extra_notes: (params.extra_notes || '').trim()
       ? `## Additional Notes & Constraints\n${(params.extra_notes || '').trim()}`
       : '',
@@ -537,7 +550,7 @@ const RESPONSE_SCHEMA = {
     },
     annotated_lean: {
       type: Type.STRING,
-      description: 'Complete standalone Lean 4 file with rich module docstring (/-! ... -/), helper docstrings, and line-by-line `--` comments mapping every informal phrase to Lean 4 syntax, ending in `:= by sorry`.',
+      description: 'Single standalone Lean 4 statement file (with `import Mathlib` when in Mathlib mode, explicit type annotations on every bound variable, spelled-out domain guards, module docstring /-! ... -/, and line-by-line `--` comments mapping each LaTeX clause to Lean 4), ending strictly with `:= by sorry` (statement formalisation only, never proof synthesis).',
     },
     translation_breakdown: {
       type: Type.ARRAY,

@@ -42,12 +42,18 @@ class AuditFinding:
     message: str
 
 
+def _unwrap_latex_fence(raw: str) -> str:
+    trimmed = raw.strip()
+    match = re.match(r"^```(?:latex|tex)?\s*\n([\s\S]*?)\n?```$", trimmed, flags=re.IGNORECASE)
+    return (match.group(1) if match else trimmed).strip()
+
+
 def build_autoformalise_prompt(
     informal: str,
     *,
     title: str = "",
     source: str = "",
-    library_mode: str = "auto",
+    library_mode: str = "mathlib",
     level: str = "",
     field: str = "",
     extra_notes: str = "",
@@ -59,17 +65,23 @@ def build_autoformalise_prompt(
     lean_ver, _ = context_pack.pinned_toolchain(root)
     mode_labels = {
         "core": "Core Lean only (no Mathlib imports; imports MUST be [])",
-        "mathlib": "Mathlib allowed (import minimal accurate Mathlib modules)",
-        "auto": "Auto (prefer Core Lean for elementary claims; use minimal Mathlib imports when needed)",
+        "mathlib": "Mathlib (import Mathlib or minimal accurate Mathlib modules)",
+        "auto": "Auto (prefer Core Lean for elementary claims; use Mathlib when needed)",
+    }
+    directive_labels = {
+        "core": "Core Lean 4 only (no Mathlib imports)",
+        "mathlib": "Mathlib",
+        "auto": "Mathlib (or Core Lean 4 for elementary claims)",
     }
     replacements = {
         "lean_version": lean_ver or "see lean-toolchain",
         "library_mode": mode_labels.get(library_mode, library_mode),
+        "library_directive": directive_labels.get(library_mode, "Mathlib"),
         "title": title.strip() or "(untitled mathematical claim)",
         "source": source.strip() or "(user-supplied problem)",
         "level": level.strip() or "unspecified",
         "field": field.strip() or "mathematics",
-        "informal": informal.strip(),
+        "informal": _unwrap_latex_fence(informal),
         "extra_notes": f"## Additional Notes & Constraints\n{extra_notes.strip()}" if extra_notes.strip() else "",
     }
 

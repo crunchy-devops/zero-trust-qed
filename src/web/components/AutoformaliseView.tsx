@@ -6,7 +6,9 @@ import {
   CheckCircle2,
   AlertTriangle,
   XCircle,
+  Code2,
   Copy,
+  Eraser,
   FileCode2,
   RefreshCw,
   Save,
@@ -22,6 +24,7 @@ import type {
 interface Props {
   problems: ProblemItem[];
   initialTarget: { problemId: string; stepId: string } | null;
+  leanToolchain?: string;
   onProblemSaved: () => Promise<void>;
   onOpenInGate: (problemId: string, stepId: string, code?: string) => void;
 }
@@ -37,17 +40,54 @@ interface ExamplePreset {
   notes: string;
 }
 
+const LATEX_PLACEHOLDER_BODY =
+  '% Paste your raw LaTeX problem (plus any custom \\newcommand definitions) here';
+
+const LATEX_STARTER_TEMPLATE = `\`\`\`latex\n${LATEX_PLACEHOLDER_BODY}\n\`\`\``;
+
+function unwrapLatexFence(raw: string): string {
+  const trimmed = raw.trim();
+  const match = trimmed.match(/^```(?:latex|tex)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i);
+  return match ? match[1].trim() : trimmed;
+}
+
+function stripCosmeticLatex(raw: string): { cleaned: string; removedCount: number } {
+  const patterns: RegExp[] = [
+    /\\vspace\*?\{[^{}]*\}/g,
+    /\\hspace\*?\{[^{}]*\}/g,
+    /\\label\{[^{}]*\}/g,
+    /\\(?:eq|page)?ref\{[^{}]*\}/g,
+    /\\(?:noindent|smallskip|medskip|bigskip|clearpage|newpage|pagebreak|linebreak|centering)\b[ \t]*/g,
+  ];
+  let removedCount = 0;
+  let cleaned = raw;
+  for (const rx of patterns) {
+    cleaned = cleaned.replace(rx, () => {
+      removedCount += 1;
+      return '';
+    });
+  }
+  cleaned = cleaned.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
+  return { cleaned, removedCount };
+}
+
 const PRESETS: ExamplePreset[] = [
   {
-    label: 'Core Lean · Sum of cubes',
-    title: 'Sum of the first n cubes',
-    source: 'Elementary induction exercise',
+    label: 'Mathlib · AM-GM for two reals',
+    title: 'Two-variable AM-GM inequality',
+    source: 'Real analysis exercise',
     level: 'A-level',
-    field: 'Number Theory',
-    library: 'core',
-    informal:
-      'For every natural number n, the sum of the first n cubes 0^3 + 1^3 + ... + (n - 1)^3 equals (n * (n - 1) / 2)^2, or equivalently 4 * sum_{k=0}^{n} k^3 = (n * (n + 1))^2.',
-    notes: 'Avoid natural-number division or subtraction traps by using the multiplication form 4 * sum = (n * (n + 1))^2.',
+    field: 'Real Analysis',
+    library: 'mathlib',
+    informal: [
+      '```latex',
+      '\\newcommand{\\R}{\\mathbb{R}}',
+      'For all $x, y \\in \\R$ with $x \\ge 0$ and $y \\ge 0$, prove that',
+      '\\[ \\sqrt{x y} \\le \\frac{x + y}{2}, \\]',
+      'with equality if and only if $x = y$.',
+      '```',
+    ].join('\n'),
+    notes: 'State both the inequality and the iff equality condition with explicit non-negativity guards.',
   },
   {
     label: 'Mathlib · Irrationality of √3',
@@ -56,36 +96,57 @@ const PRESETS: ExamplePreset[] = [
     level: 'Undergraduate',
     field: 'Number Theory',
     library: 'mathlib',
-    informal:
-      'The real number sqrt(3) is irrational; equivalently, there are no coprime integers a, b with b != 0 such that a^2 = 3 * b^2.',
+    informal: [
+      '```latex',
+      '\\newcommand{\\R}{\\mathbb{R}}',
+      '\\newcommand{\\Q}{\\mathbb{Q}}',
+      'Prove that $\\sqrt{3} \\in \\R \\setminus \\Q$ (i.e., $\\sqrt{3}$ is irrational).',
+      '```',
+    ].join('\n'),
     notes: 'Use Mathlib Irrational (Real.sqrt 3) and comment on how Mathlib defines Irrational.',
   },
   {
-    label: 'Mathlib · AM-GM for two reals',
-    title: 'Two-variable AM-GM inequality',
-    source: 'Real analysis exercise',
+    label: 'Mathlib · Sum of cubes',
+    title: 'Sum of the first n cubes',
+    source: 'Elementary induction exercise',
     level: 'A-level',
-    field: 'Real Analysis',
+    field: 'Number Theory',
     library: 'mathlib',
-    informal:
-      'For all non-negative real numbers x and y, the geometric mean sqrt(x * y) is at most the arithmetic mean (x + y) / 2, with equality if and only if x = y.',
-    notes: 'State both the inequality and the iff equality condition cleanly.',
+    informal: [
+      '```latex',
+      '\\newcommand{\\N}{\\mathbb{N}}',
+      'For every $n \\in \\N$, prove that',
+      '\\[ 4 \\sum_{k=0}^{n} k^3 = (n (n + 1))^2. \\]',
+      '```',
+    ].join('\n'),
+    notes: 'Keep the multiplication form 4 * sum = (n * (n + 1))^2 to avoid natural-number division or subtraction truncation.',
   },
   {
-    label: 'Core Lean · Divisibility of n^3 - n',
+    label: 'Core Lean · Divisibility of n³ - n',
     title: 'Three consecutive integers product is divisible by 6',
     source: 'Elementary number theory',
     level: 'A-level',
     field: 'Number Theory',
     library: 'core',
-    informal: 'For every integer n, 6 divides n^3 - n.',
+    informal: [
+      '```latex',
+      '\\newcommand{\\Z}{\\mathbb{Z}}',
+      'For every $n \\in \\Z$, prove that $6 \\mid (n^3 - n)$.',
+      '```',
+    ].join('\n'),
     notes: 'Use Int (not Nat) so n^3 - n has exact integer subtraction without truncation.',
   },
 ];
 
 type OutputTab = 'annotated' | 'audit' | 'artifacts';
 
-export function AutoformaliseView({ problems, initialTarget, onProblemSaved, onOpenInGate }: Props) {
+export function AutoformaliseView({
+  problems,
+  initialTarget,
+  leanToolchain,
+  onProblemSaved,
+  onOpenInGate,
+}: Props) {
   const unformalisedTargets = useMemo(() => {
     const list: Array<{ problem: ProblemItem; stepId: string; part: string; locator: string; informal: string }> = [];
     for (const p of problems) {
@@ -122,9 +183,38 @@ export function AutoformaliseView({ problems, initialTarget, onProblemSaved, onO
   const [part, setPart] = useState('');
   const [level, setLevel] = useState('Undergraduate');
   const [field, setField] = useState('Number Theory');
-  const [libraryMode, setLibraryMode] = useState<'auto' | 'core' | 'mathlib'>('auto');
+  const [libraryMode, setLibraryMode] = useState<'auto' | 'core' | 'mathlib'>('mathlib');
   const [informal, setInformal] = useState('');
   const [extraNotes, setExtraNotes] = useState('');
+  const [latexCleanNote, setLatexCleanNote] = useState<string | null>(null);
+
+  const leanVersion = useMemo(() => {
+    const raw = (leanToolchain || '').trim();
+    if (!raw) return 'v4.35.0';
+    const parts = raw.split(':');
+    return parts[parts.length - 1] || 'v4.35.0';
+  }, [leanToolchain]);
+
+  const promptPreview = useMemo(() => {
+    const libLabel =
+      libraryMode === 'core'
+        ? 'Core Lean 4 only (no Mathlib imports)'
+        : libraryMode === 'auto'
+          ? 'Mathlib (or Core Lean 4 for elementary claims)'
+          : 'Mathlib';
+    const body = unwrapLatexFence(informal) || LATEX_PLACEHOLDER_BODY;
+    return [
+      `Translate the LaTeX problem below into a Lean 4 theorem statement using ${libLabel} (Lean ${leanVersion}).`,
+      '- Output ONLY one ```lean code block.',
+      '- Formalise the statement only and end with `:= by sorry`.',
+      '- Use explicit types for all variables and avoid `ℕ` subtraction unless strictly intended.',
+      '- Spell out any implicit domain guards (e.g., non-zero denominators, positivity).',
+      '',
+      '```latex',
+      body,
+      '```',
+    ].join('\n');
+  }, [informal, libraryMode, leanVersion]);
 
   // Autoformalisation result & editable copy
   const [translating, setTranslating] = useState(false);
@@ -197,8 +287,31 @@ export function AutoformaliseView({ problems, initialTarget, onProblemSaved, onO
     setLibraryMode(preset.library);
     setInformal(preset.informal);
     setExtraNotes(preset.notes);
+    setLatexCleanNote(null);
     setErrorMsg(null);
     setSaveFeedback(null);
+  };
+
+  const handleStripCosmeticLatex = () => {
+    const { cleaned, removedCount } = stripCosmeticLatex(informal);
+    setInformal(cleaned);
+    setLatexCleanNote(
+      removedCount > 0
+        ? `Removed ${removedCount} cosmetic LaTeX layout command${removedCount === 1 ? '' : 's'}.`
+        : 'No cosmetic layout commands (\\vspace, \\label, \\ref, etc.) found.',
+    );
+  };
+
+  const handleWrapLatexTemplate = () => {
+    const trimmed = informal.trim();
+    if (!trimmed) {
+      setInformal(LATEX_STARTER_TEMPLATE);
+      setLatexCleanNote('Inserted fenced ```latex starter template.');
+      return;
+    }
+    const unwrapped = unwrapLatexFence(trimmed);
+    setInformal(`\`\`\`latex\n${unwrapped}\n\`\`\``);
+    setLatexCleanNote('Wrapped problem statement in a fenced ```latex block.');
   };
 
   const parseJsonSafe = async (res: Response): Promise<{ data: any; rawText: string }> => {
@@ -480,20 +593,91 @@ export function AutoformaliseView({ problems, initialTarget, onProblemSaved, onO
           </div>
         )}
 
+        {/* LaTeX & Statement-Only Formalisation Guidance */}
+        <div className="border border-slate-200 bg-slate-50/70 rounded-lg p-4 space-y-2.5 text-xs leading-relaxed text-slate-700">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <span className="font-semibold text-slate-900">
+              How to Format LaTeX Problems for Gemini Statement Formalisation
+            </span>
+            <span className="font-mono text-slate-500">
+              Pinned toolchain: Lean {leanVersion}
+            </span>
+          </div>
+          <p>
+            The cleanest way to feed a maths problem into Gemini is to paste the raw LaTeX source inside a fenced{' '}
+            <code className="font-mono text-slate-900 bg-white border border-slate-200 rounded px-1 py-0.5">
+              ```latex
+            </code>{' '}
+            code block, rather than copy-pasting rendered equations out of a PDF where fractions and subscripts tend to
+            arrive looking as though they survived a small explosion. Before hitting send, strip out purely cosmetic
+            layout commands (
+            <code className="font-mono text-slate-900">\vspace</code>,{' '}
+            <code className="font-mono text-slate-900">\label</code>,{' '}
+            <code className="font-mono text-slate-900">\ref</code>), and if the paper relies on custom author macros
+            like <code className="font-mono text-slate-900">\R</code> or{' '}
+            <code className="font-mono text-slate-900">\eps</code>, paste those{' '}
+            <code className="font-mono text-slate-900">\newcommand</code> lines at the top of the block so Gemini does
+            not have to guess what they mean.
+          </p>
+          <p>
+            Once the LaTeX is neatly fenced, resist the temptation to ask Gemini for a complete Lean 4 proof in one
+            breath. Research on natural-language-to-Lean pipelines consistently shows that separating statement
+            formalisation from proof synthesis is the single best way to keep models honest. Ask Gemini to output only a
+            single{' '}
+            <code className="font-mono text-slate-900 bg-white border border-slate-200 rounded px-1 py-0.5">
+              ```lean
+            </code>{' '}
+            block with <code className="font-mono text-slate-900">import Mathlib</code>, explicit type annotations on
+            every bound variable, and <code className="font-mono text-slate-900">:= by sorry</code> at the end, while
+            pinning your Lean 4 version and warning it away from truncated natural-number subtraction when{' '}
+            <code className="font-mono text-slate-900">\mathbb&#123;Z&#125;</code> or{' '}
+            <code className="font-mono text-slate-900">\mathbb&#123;R&#125;</code> is meant.
+          </p>
+        </div>
+
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div className="lg:col-span-8 space-y-3">
             <div className="space-y-1.5">
-              <label htmlFor="af-informal" className="block text-xs font-medium text-slate-700">
-                Informal Mathematical Statement
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="af-informal" className="block text-xs font-medium text-slate-700">
+                  Raw LaTeX Problem Statement (fenced <span className="font-mono">```latex</span> + custom{' '}
+                  <span className="font-mono">\newcommand</span> macros)
+                </label>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleWrapLatexTemplate}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Code2 className="w-3.5 h-3.5 text-slate-500" />
+                    Wrap / Insert LaTeX Fence
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleStripCosmeticLatex}
+                    disabled={!informal.trim()}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white hover:bg-slate-50 disabled:opacity-50 border border-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Eraser className="w-3.5 h-3.5 text-slate-500" />
+                    Strip Cosmetic LaTeX
+                  </button>
+                </div>
+              </div>
               <textarea
                 id="af-informal"
-                rows={6}
+                rows={8}
                 value={informal}
-                onChange={(e) => setInformal(e.target.value)}
-                placeholder="Example: Prove that if n is an integer and n^2 is divisible by 3, then n is divisible by 3."
-                className="w-full rounded-lg border border-slate-300 bg-slate-50/50 p-3.5 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
+                onChange={(e) => {
+                  setInformal(e.target.value);
+                  if (latexCleanNote) setLatexCleanNote(null);
+                }}
+                spellCheck={false}
+                placeholder={LATEX_STARTER_TEMPLATE}
+                className="w-full rounded-lg border border-slate-300 bg-slate-50/50 p-3.5 font-mono text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
               />
+              {latexCleanNote && (
+                <p className="text-xs text-slate-500">{latexCleanNote}</p>
+              )}
             </div>
 
             <div className="space-y-1.5">
@@ -505,9 +689,32 @@ export function AutoformaliseView({ problems, initialTarget, onProblemSaved, onO
                 rows={2}
                 value={extraNotes}
                 onChange={(e) => setExtraNotes(e.target.value)}
-                placeholder="Example: Prefer Int over Nat; state solve problems as iff; avoid custom definitions when Mathlib has a standard predicate."
+                placeholder="Example: Prefer Int or Real over Nat; state solve problems as iff; spell out non-zero denominators and positivity guards."
                 className="w-full rounded-lg border border-slate-300 bg-slate-50/50 p-3 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
               />
+            </div>
+
+            <div className="space-y-1.5 pt-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-700">
+                  Prompt Template Sent to Gemini (Statement-Only Directive)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleCopy('prompt_preview', promptPreview)}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  {copiedKey === 'prompt_preview' ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  {copiedKey === 'prompt_preview' ? 'Copied Prompt' : 'Copy Prompt'}
+                </button>
+              </div>
+              <pre className="border border-slate-200 bg-slate-950 text-slate-100 rounded-lg p-3.5 font-mono text-xs leading-relaxed overflow-x-auto max-h-56 whitespace-pre-wrap">
+                {promptPreview}
+              </pre>
             </div>
           </div>
 
@@ -536,9 +743,9 @@ export function AutoformaliseView({ problems, initialTarget, onProblemSaved, onO
                 onChange={(e) => setLibraryMode(e.target.value as 'auto' | 'core' | 'mathlib')}
                 className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/15"
               >
+                <option value="mathlib">Mathlib (import Mathlib / minimal Mathlib modules)</option>
                 <option value="auto">Auto (Core Lean when elementary, Mathlib when needed)</option>
                 <option value="core">Core Lean 4 only (no Mathlib imports)</option>
-                <option value="mathlib">Mathlib (import minimal Mathlib modules)</option>
               </select>
             </div>
 
@@ -589,7 +796,8 @@ export function AutoformaliseView({ problems, initialTarget, onProblemSaved, onO
 
         <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-slate-100">
           <div className="text-xs text-slate-500">
-            Zero-trust policy: every autoformalised statement starts marked unreviewed until a human verifies semantic fidelity.
+            Zero-trust policy: Gemini formalises the statement only (ending with{' '}
+            <span className="font-mono">:= by sorry</span>) and every statement starts unreviewed until a human verifies semantic fidelity.
           </div>
           <button
             type="button"
@@ -634,6 +842,14 @@ export function AutoformaliseView({ problems, initialTarget, onProblemSaved, onO
                 <span>Prompt {response.prompt_version}: {response.prompt_sha256.slice(0, 12)}</span>
                 <span aria-hidden="true">·</span>
                 <span>Statement SHA: {derived.statement_sha256.slice(0, 12)}</span>
+                {response.usage && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span className="tabular-nums">
+                      Tokens: {response.usage.total_tokens.toLocaleString()}
+                    </span>
+                  </>
+                )}
                 <span aria-hidden="true">·</span>
                 <span className={errorCount > 0 ? 'text-red-700 font-medium' : warningCount > 0 ? 'text-amber-700 font-medium' : 'text-emerald-700 font-medium'}>
                   Audit: {errorCount} error{errorCount === 1 ? '' : 's'}, {warningCount} warning{warningCount === 1 ? '' : 's'}
